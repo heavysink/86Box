@@ -81,13 +81,12 @@
 
 /* Feature flags for miscellaneous internal devices. */
 #define MACHINE_FLAGS_NONE        0x0000000000000000ULL /* sys has no int devices */
-#define MACHINE_SOFTFLOAT_ONLY    0x0000000000000001ULL /* sys requires SoftFloat FPU */
-#define MACHINE_VIDEO             0x0000000000000002ULL /* sys has int video */
-#define MACHINE_VIDEO_EXT         0x0000000000000004ULL /* sys has ext display */
-#define MACHINE_VIDEO_ONLY        0x0000000000000008ULL /* sys has fixed video */
-#define MACHINE_KEYBOARD          0x0000000000000010ULL /* sys has int keyboard */
-#define MACHINE_KEYBOARD_AX       0x0000000000000020ULL /* sys has Japanese AX keyboard */
-#define MACHINE_KEYBOARD_JIS      0x0000000000000020ULL /* sys has Japanese PS/55 keyboard */
+#define MACHINE_NO_FPU_SOCKET     0x0000000000000001ULL /* sys has no ext FPU socket */
+#define MACHINE_SOFTFLOAT_ONLY    0x0000000000000002ULL /* sys requires SoftFloat FPU */
+#define MACHINE_VIDEO             0x0000000000000004ULL /* sys has int video */
+#define MACHINE_VIDEO_EXT         0x0000000000000008ULL /* sys has ext display */
+#define MACHINE_VIDEO_ONLY        0x0000000000000010ULL /* sys has fixed video */
+#define MACHINE_KEYBOARD          0x0000000000000020ULL /* sys has int keyboard */
 #define MACHINE_MOUSE             0x0000000000000040ULL /* sys has int mouse */
 #define MACHINE_FDC               0x0000000000000080ULL /* sys has int FDC */
 #define MACHINE_LPT_PRI           0x0000000000000100ULL /* sys has int pri LPT */
@@ -101,6 +100,7 @@
 #define MACHINE_UART_QUA          0x0000000000008000ULL /* sys has int qua UART */
 #define MACHINE_GAMEPORT          0x0000000000010000ULL /* sys has int game port */
 #define MACHINE_SOUND             0x0000000000020000ULL /* sys has int sound */
+#define MACHINE_SOUND_FIXED       0x0000002000000000ULL /* sound slot 1 is fixed onboard */
 #define MACHINE_NIC_PRI           0x0000000000040000ULL /* sys has int pri NIC */
 #define MACHINE_NIC_SEC           0x0000000400000000ULL /* sys has int sec NIC */
 /* Feature flags for advanced devices. */
@@ -109,6 +109,8 @@
 #define MACHINE_PCI_INTERNAL      0x0000000000200000ULL /* sys has only internal PCI */
 #define MACHINE_AGP_INTERNAL      0x0000000000400000ULL /* sys has only internal AGP */
 #define MACHINE_CARTRIDGE         0x0000000200000000ULL /* sys has cartridge bays */
+#define MACHINE_ECC               0x0000004000000000ULL /* sys takes ECC memory, emulated by its chipset */
+#define MACHINE_SBLINK            0x0000008000000000ULL /* sys has an SB-Link (PC/PCI DMA) header or its footprint */
 /* Feature flags for internal storage controllers. */
 #define MACHINE_MFM               0x0000000000800000ULL /* sys has int MFM/RLL */
 #define MACHINE_XTA               0x0000000001000000ULL /* sys has int XTA */
@@ -121,6 +123,8 @@
 #define MACHINE_USB               0x0000000080000000ULL /* sys has int USB */
 #define MACHINE_ZENITH            0x0000000100000000ULL /* sys is Zenith */
 #define MACHINE_IDE_INTERNAL      0x0000000800000000ULL /* sys int IDE only with the Internal controller */
+#define MACHINE_SASI              0x0000010000000000ULL /* sys has int SASI */
+#define MACHINE_JAPANESE          0x0000001000000000ULL /* sys is Japanese: its DOS uses code page 932 */
 /* Combined flags. */
 #define MACHINE_LPT               (MACHINE_LPT_PRI | MACHINE_LPT_SEC | MACHINE_LPT_TER)
 #define MACHINE_UART              (MACHINE_UART_PRI | MACHINE_UART_SEC | \
@@ -141,7 +145,8 @@
 #define MACHINE_IDE_QUAD          (MACHINE_IDE_DUAL | MACHINE_IDE_DUALTQ) /* sys has int quad IDE/ATAPI - mark as dual + both ter and and qua IDE/ATAPI */
 #define MACHINE_HDC               (MACHINE_MFM | MACHINE_XTA | \
                                    MACHINE_ESDI | MACHINE_IDE_QUAD | \
-                                   MACHINE_SCSI | MACHINE_USB)
+                                   MACHINE_SCSI | MACHINE_USB | \
+                                   MACHINE_SASI)
 /* Special combined flags. */
 #define MACHINE_PIIX              (MACHINE_IDE_DUAL)
 #define MACHINE_PIIX3             (MACHINE_PIIX | MACHINE_USB)
@@ -185,8 +190,10 @@ enum {
     MACHINE_TYPE_NONE       = 0,
     MACHINE_TYPE_8088,
     MACHINE_TYPE_8086,
+    MACHINE_TYPE_186,
     MACHINE_TYPE_286,
     MACHINE_TYPE_386SX,
+    MACHINE_TYPE_386EX,
     MACHINE_TYPE_M6117,
     MACHINE_TYPE_486SLC,
     MACHINE_TYPE_386DX,
@@ -240,6 +247,7 @@ enum {
     MACHINE_CHIPSET_CT_CS4031,
     MACHINE_CHIPSET_CONTAQ_82C596,
     MACHINE_CHIPSET_CONTAQ_82C597,
+    MACHINE_CHIPSET_CYRIX_CX5530,
     MACHINE_CHIPSET_IMS_8848,
     MACHINE_CHIPSET_INTEL_82335,
     MACHINE_CHIPSET_INTEL_420TX,
@@ -289,6 +297,7 @@ enum {
     MACHINE_CHIPSET_SIS_5571,
     MACHINE_CHIPSET_SIS_5581,
     MACHINE_CHIPSET_SIS_530,
+    MACHINE_CHIPSET_SIS_620,
     MACHINE_CHIPSET_SIS_5591,
     MACHINE_CHIPSET_SIS_5600,
     MACHINE_CHIPSET_SMSC_VICTORYBX_66,
@@ -373,6 +382,9 @@ typedef struct _machine_ {
     void                  *kbc_device;
 #endif /* EMU_DEVICE_H */
     uintptr_t              kbc_params;
+    /* Explicit UPI-42 keyboard controller firmware image path; NULL disables
+     * the firmware-based KBC for this machine. */
+    const char            *kbc_fwvers;
 #ifdef EMU_DEVICE_H
     const device_t        *nvr_device;
 #else
@@ -399,6 +411,7 @@ typedef struct _machine_ {
     const device_t        *net_device;
     const device_t        *ide_device;  /* on-board IDE chip, not the chipset's */
     const device_t        *scsi_device; /* on-board SCSI chip */
+    const device_t        *pcmcia_device; /* on-board PC Card controller */
 #else
     void                  *device;
     void                  *kbd_device;
@@ -409,6 +422,7 @@ typedef struct _machine_ {
     void                  *net_device;
     void                  *ide_device;
     void                  *scsi_device;
+    void                  *pcmcia_device;
 #endif
     const char            *aliases[16];
 } machine_t;
@@ -421,6 +435,12 @@ extern int                    bios_only;
 extern int                    machine;
 extern void *                 machine_snd;
 
+/* Emulated power button types, for machine_set_power_button(). */
+enum {
+    POWER_BUTTON_ACPI = 0,           /* Raises an ACPI power button event. */
+    POWER_BUTTON_CONVERTIBLE_SUSPEND /* IBM PC Convertible: suspends, then cuts power. */
+};
+
 /* Core functions. */
 extern int             machine_count(void);
 extern int             machine_available(int m);
@@ -429,8 +449,15 @@ extern const char *    machine_get_internal_name(void);
 extern const char *    machine_get_nvr_name(void);
 extern int             machine_get_machine_from_internal_name(const char *s);
 extern void            machine_init(void);
+/* The machine's emulated power button: one slot, cleared on every hard reset;
+   the last setter wins. machine_power_button_type() returns -1 when there is
+   none. Press it on the CPU thread, at a safe point. */
+extern void            machine_set_power_button(int type, void (*press)(void *priv), void *priv);
+extern int             machine_power_button_type(void);
+extern void            machine_power_button_press(void);
 #ifdef EMU_DEVICE_H
 extern const device_t *machine_get_kbc_device(int m);
+extern const device_t *machine_get_kbd_device(int m);
 extern const device_t *machine_get_nvr_device(int m);
 extern const device_t *machine_get_sio_device(int m);
 extern const device_t *machine_get_device(int m);
@@ -439,6 +466,7 @@ extern const device_t *machine_get_vid_device(int m);
 extern const device_t *machine_get_tablet_device(int m);
 extern const device_t *machine_get_snd_device(int m);
 extern const device_t *machine_get_net_device(int m);
+extern const device_t *machine_get_pcmcia_device(int m);
 extern const device_t *machine_get_ide_device(int m);
 extern const device_t *machine_get_scsi_device(int m);
 #endif
@@ -469,6 +497,7 @@ extern uint8_t         machine_generic_p1_handler(void);
 extern uint8_t         machine_ncr_p1_handler(void);
 extern uint8_t         machine_ps1_p1_handler(void);
 extern uint8_t         machine_ps2_isa_p1_handler(void);
+extern uint8_t         machine_vaxmate_p1_handler(void);
 extern uint8_t         machine_t3100e_p1_handler(void);
 
 extern uint8_t         machine_get_p1_default(void);
@@ -494,7 +523,34 @@ extern void            machine_init_gpio_acpi(void);
 extern uint32_t        machine_handle_gpio_acpi(uint8_t write, uint32_t val);
 
 /* Initialization functions for boards and systems. */
+
+/* machine_common_init_ex() and machine_at_common_init_ex() flags: the ways a board isn't a standard PC or AT, whose parts it sets up itself. */
+enum {
+    MACHINE_NONSTANDARD_DMA = 0x01, /* no 8237A DMA controllers or page registers, only the DMA core: its DMA unit registers itself with dma_set_controller() */
+    MACHINE_NONSTANDARD_PIT = 0x02  /* no standard 8253/8254 PIT: the board sets its timer up, refresh included */
+};
+
 extern void            machine_common_init(const machine_t *);
+extern int             machine_pc9801vx_init(const machine_t *);
+extern int             machine_pc9801bx4_init(const machine_t *);
+extern int             machine_pc9821xe10_init(const machine_t *);
+extern int             machine_pc98_com_available(int m, int port);
+extern int             machine_pc98_has_kbd_leds(int m);
+extern int             machine_pc98_has_setup_menu(int m);
+extern uint32_t        machine_pc98_cpu_board_speed(int m, const char *family, uint32_t rspeed, double multi);
+extern void            machine_pc98_hard_reset_setup(void);
+extern int             machine_pc9821ap2_init(const machine_t *);
+extern int             machine_pc9821an_init(const machine_t *);
+extern int             machine_pc9801da_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t pc9801vx_device;
+extern const device_t pc9801bx4_device;
+extern const device_t pc9821xe10_device;
+extern const device_t pc9821ap2_device;
+extern const device_t pc9821an_device;
+extern const device_t pc9801da_device;
+#endif
+extern void            machine_common_init_ex(const machine_t *, uint32_t flags);
 extern int             machine_ibm5140_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  ibm5140_device;
@@ -594,6 +650,22 @@ extern int             machine_at_spc4216p_init(const machine_t *);
 extern int             machine_at_spc4620p_init(const machine_t *);
 extern int             machine_at_senor_scat286_init(const machine_t *);
 
+/* m_at_tandy_vis.c */
+#ifdef EMU_DEVICE_H
+extern const device_t  tvis_device;
+extern const device_t  tvis_memcard_device;
+#endif
+extern int             machine_at_tandy_vis_init(const machine_t *);
+
+/* m_at_vaxmate.c */
+#ifdef EMU_DEVICE_H
+extern const device_t  vaxmate_device;
+extern const device_t  vaxmate_video_device;
+#endif
+extern uint8_t         vaxmate_video_spr(void *priv);
+extern void            vaxmate_video_spr_set(void *priv, uint8_t val);
+extern int             machine_at_vaxmate_init(const machine_t *);
+
 /* m_at_386sx.c */
 /* ISA */
 extern int             machine_at_pc916sx_init(const machine_t *);
@@ -639,6 +711,10 @@ extern int             machine_at_svc386sxp1_init(const machine_t *);
 
 /* OPTi 291 */
 extern int             machine_at_awardsx_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  golf_device;
+#endif
+extern int             machine_at_golf_init(const machine_t *);
 
 /* SCAMP */
 extern int             machine_at_cmdsl386sx25_init(const machine_t *);
@@ -654,6 +730,16 @@ extern int             machine_at_kmxc02_init(const machine_t *);
 
 /* WD76C10 */
 extern int             machine_at_wd76c10_init(const machine_t *);
+
+/* m_at_386ex.c */
+/* Intel 386EX-based embedded systems */
+#ifdef EMU_DEVICE_H
+extern const device_t  ts3x00_device;
+#endif
+extern uint32_t        machine_at_ts3x00_gpio_handler(uint8_t write, uint32_t val);
+extern int             machine_at_ts3100_init(const machine_t *);
+extern int             machine_at_ts3200_init(const machine_t *);
+extern int             machine_at_ts3400_init(const machine_t *);
 
 /* m_at_m6117.c */
 /* ALi M6117D */
@@ -725,6 +811,8 @@ extern int             machine_at_fic4386vcv_init(const machine_t *);
 
 /* m_at_common.c */
 extern void            machine_at_common_init(const machine_t *);
+extern void            machine_at_common_init_ex(const machine_t *, uint32_t flags);
+extern void            machine_at_add_kbc(const machine_t *);
 extern void            machine_at_init(const machine_t *);
 extern void            machine_at_ps2_init(const machine_t *);
 extern void            machine_at_common_ide_init(const machine_t *);
@@ -776,16 +864,12 @@ extern int             machine_at_vect486vl_init(const machine_t *);
 extern int             machine_at_d824_init(const machine_t *);
 
 /* VLSI 82C486 */
-extern int             machine_at_vect486n_init(const machine_t *);
-#ifdef EMU_DEVICE_H
-extern const device_t  vect486n_device;
-#endif
 extern int             machine_at_pcs44c_init(const machine_t *);
 extern int             machine_at_sensation1_init(const machine_t *);
 extern int             machine_at_tuliptc38_init(const machine_t *);
 
 /* ZyMOS Poach */
-extern int             machine_at_asus48625_init(const machine_t *); // Not yet ready
+extern int             machine_at_asus48625_init(const machine_t *);
 extern int             machine_at_isa486c_init(const machine_t *);
 extern int             machine_at_genoa486_init(const machine_t *);
 
@@ -825,6 +909,11 @@ extern int             machine_at_valuepoint433_init(const machine_t *);
 /* VLSI 82C480 */
 extern int             machine_at_monsoon_init(const machine_t *);
 extern int             machine_at_martin_init(const machine_t *);
+extern int             machine_at_martin_scsi_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  prolineamt_device;
+#endif
+extern int             machine_at_prolineamt_init(const machine_t *);
 
 /* VLSI 82C486 */
 extern int             machine_at_sensation2_init(const machine_t *);
@@ -951,6 +1040,7 @@ extern int             machine_at_ecs486_init(const machine_t *);
 extern int             machine_at_actionpc2600_init(const machine_t *);
 extern int             machine_at_actiontower8400_init(const machine_t *);
 extern int             machine_at_m919_init(const machine_t *);
+extern int             machine_at_m915i_init(const machine_t *);
 extern int             machine_at_spc7700plw_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  hot433a_device;
@@ -1035,6 +1125,7 @@ extern int             machine_at_celebris5xx_init(const machine_t *);
 /* m_at_socket5.c */
 /* i430NX */
 extern int             machine_at_p54np4_init(const machine_t *);
+extern int             machine_at_p54np4d_init(const machine_t *);
 extern int             machine_at_586ip_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  plato_device;
@@ -1183,6 +1274,11 @@ extern int             machine_at_ap5s_init(const machine_t *);
 extern int             machine_at_fm562_init(const machine_t *);
 extern int             machine_at_pc140_6260_init(const machine_t *);
 #ifdef EMU_DEVICE_H
+extern const device_t  pc340_6560_device;
+#endif
+extern uint32_t        machine_at_pc340_6560_gpio_handler(uint8_t write, uint32_t val);
+extern int             machine_at_pc340_6560_init(const machine_t *);
+#ifdef EMU_DEVICE_H
 extern const device_t  ms5124_device;
 #endif
 extern int             machine_at_ms5124_init(const machine_t *);
@@ -1198,6 +1294,11 @@ extern int             machine_at_d823_init(const machine_t *);
 extern const device_t  td3_device;
 #endif
 extern int             machine_at_td3_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  m5pe_device;
+#endif
+extern int             machine_at_m5pe_init(const machine_t *);
+extern int             machine_at_p6ndp_init(const machine_t *);
 
 /* m_at_socket7.c */
 /* i430HX */
@@ -1205,6 +1306,8 @@ extern int             machine_at_acerm3a_init(const machine_t *);
 extern int             machine_at_p55t2p4_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern void            machine_at_p65up5_common_init(const machine_t *, const device_t *northbridge);
+/* Validated helper keeps the caller-selected northbridge/CPU-card path. */
+extern void            machine_at_p65up5_validated_up_init(const machine_t *, const device_t *northbridge);
 #endif
 extern int             machine_at_p65up5_cp55t2d_init(const machine_t *);
 extern int             machine_at_rubyusb_init(const machine_t *);
@@ -1243,6 +1346,11 @@ extern int             machine_at_p5vxb_init(const machine_t *);
 extern int             machine_at_p55va_init(const machine_t *);
 extern int             machine_at_gw2kte_init(const machine_t *);
 extern int             machine_at_brio80xx_init(const machine_t *);
+extern uint32_t        machine_at_ergoe452_gpio_handler(uint8_t write, uint32_t val);
+#ifdef EMU_DEVICE_H
+extern const device_t  ergoe452_device;
+#endif
+extern int             machine_at_ergoe452_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  lgibmx52_device;
 #endif
@@ -1271,6 +1379,9 @@ extern const device_t  an430tx_device;
 #endif
 extern int             machine_at_an430tx_init(const machine_t *);
 extern int             machine_at_ym430tx_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  thunderbolt_device;
+#endif
 extern int             machine_at_thunderbolt_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  ms5156_device;
@@ -1292,6 +1403,13 @@ extern int             machine_at_via809ds_init(const machine_t *);
 
 /* SiS 5571 */
 extern int             machine_at_cb52xsi_init(const machine_t *);
+
+/* Cyrix MediaGX MMX + Cx5530 */
+extern int             machine_at_p5gxm_init(const machine_t *);
+extern uint32_t        machine_at_p5gxm_gpio_handler(uint8_t write, uint32_t val);
+extern int             machine_at_t3032_init(const machine_t *);
+extern int             machine_at_awp601_init(const machine_t *);
+extern int             machine_at_msc655b_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  ms5146_device;
 #endif
@@ -1321,6 +1439,10 @@ extern int             machine_at_m558_init(const machine_t *);
 
 /* m_at_sockets7.c */
 /* ALi ALADDiN V */
+#ifdef EMU_DEVICE_H
+extern const device_t  acerv70ma_device;
+#endif
+extern int             machine_at_acerv70ma_init(const machine_t *);
 extern int             machine_at_p5a_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  cobalt3k_carmel_device;
@@ -1345,6 +1467,7 @@ extern const device_t  in530_device;
 #endif
 extern int             machine_at_in530_init(const machine_t *);
 extern int             machine_in530_boot_logo(void);
+extern int             machine_at_compaqms_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  ga5smm_device;
 #endif
@@ -1361,6 +1484,12 @@ extern int             machine_at_mvp3_init(const machine_t *);
 extern int             machine_at_ficva503a_init(const machine_t *);
 extern int             machine_at_5emapro_init(const machine_t *);
 extern int             machine_at_k6bv3p_a_init(const machine_t *);
+
+/* VIA VPX */
+#ifdef EMU_DEVICE_H
+extern const device_t  tx100_device;
+#endif
+extern int             machine_at_tx100_init(const machine_t *);
 
 /* SiS 5591 */
 extern int             machine_at_5sg100_init(const machine_t *);
@@ -1423,6 +1552,10 @@ extern const device_t  lx6_device;
 #endif
 extern int             machine_at_lx6_init(const machine_t *);
 #ifdef EMU_DEVICE_H
+extern const device_t  qdilegendv_device;
+#endif
+extern int             machine_at_qdilegendv_init(const machine_t *);
+#ifdef EMU_DEVICE_H
 extern const device_t  bravomst6233_device;
 #endif
 extern int             machine_at_bravomst6233_init(const machine_t *);
@@ -1436,6 +1569,10 @@ extern int             machine_at_ma30d_init(const machine_t *);
 
 /* i440EX */
 #ifdef EMU_DEVICE_H
+extern const device_t  acerv65ma_device;
+#endif
+extern int             machine_at_acerv65ma_init(const machine_t *);
+#ifdef EMU_DEVICE_H
 extern const device_t  in440ex_device;
 #endif
 extern int             machine_at_in440ex_init(const machine_t *);
@@ -1448,6 +1585,13 @@ extern const device_t  optiplexe1_device;
 #endif
 extern int             machine_at_optiplexe1_init(const machine_t *);
 extern int             machine_at_brio83xx_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  vectravecs7_device;
+#endif
+extern int             machine_at_vectravecs7_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  p6i440e2_device;
+#endif
 extern int             machine_at_p6i440e2_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  como_device;
@@ -1455,26 +1599,39 @@ extern const device_t  como_device;
 extern int             machine_at_como_init(const machine_t *);
 
 /* i440BX */
-extern int             machine_at_bf6_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  be6ii_device;
+extern const device_t  be6ii_12_20_device;
 #endif
 extern int             machine_at_be6ii_init(const machine_t *);
+extern int             machine_at_be6ii_12_20_init(const machine_t *);
+extern int             machine_at_bf6_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  bx6_device;
 #endif
 extern int             machine_at_bx6_init(const machine_t *);
 #ifdef EMU_DEVICE_H
-extern const device_t  ax6bc_device;
+extern const device_t  p2bls_device;
 #endif
-extern int             machine_at_ax6bc_init(const machine_t *);
 extern int             machine_at_p2bls_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  p2bae_device;
+#endif
+extern int             machine_at_p2bae_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  p3bf_device;
+#endif
 extern int             machine_at_p3bf_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  optiplexgx1_device;
 #endif
 extern int             machine_at_optiplexgx1_init(const machine_t *);
+extern int             machine_at_vectrave6s8_init(const machine_t *);
 extern int             machine_at_ergox365_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  ax6bc_device;
+#endif
+extern int             machine_at_ax6bc_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  ga686_device;
 #endif
@@ -1544,6 +1701,12 @@ extern int             machine_at_gt694va_init(const machine_t *);
 extern int             machine_at_p6f99_init(const machine_t *);
 extern int             machine_at_m747_init(const machine_t *);
 
+/* SiS 620 */
+#ifdef EMU_DEVICE_H
+extern const device_t  m748mr_device;
+#endif
+extern int             machine_at_m748mr_init(const machine_t *);
+
 /* m_at_slot1_2.c */
 /* i440GX */
 extern int             machine_at_fw6400gx_init(const machine_t *);
@@ -1567,7 +1730,16 @@ extern int             machine_at_p6bat_init(const machine_t *);
 
 /* m_at_slot2.c */
 /* i440GX */
+#ifdef EMU_DEVICE_H
+extern const device_t  acerm21a_device;
+#endif
+extern int             machine_at_acerm21a_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  gxbm_device;
+#endif
+extern int             machine_at_gxbm_init(const machine_t *);
 extern int             machine_at_6gxu_init(const machine_t *);
+extern int             machine_at_s2dg2_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t  s2dge_device;
 #endif
@@ -1578,6 +1750,10 @@ extern int             machine_at_s2dge_init(const machine_t *);
 extern int             machine_at_s370slm_init(const machine_t *);
 
 /* i440BX */
+#ifdef EMU_DEVICE_H
+extern const device_t  bp6_device;
+#endif
+extern int             machine_at_bp6_init(const machine_t *);
 extern int             machine_at_awo671r_init(const machine_t *);
 extern int             machine_at_ambx133_init(const machine_t *);
 extern int             machine_at_cubx_init(const machine_t *);
@@ -1587,11 +1763,22 @@ extern const device_t  em440_device;
 extern int             machine_at_em440_init(const machine_t *);
 
 /* i440ZX */
+extern int             machine_at_acerv66ma_init(const machine_t *);
 extern int             machine_at_bl440zx_init(const machine_t *);
 extern int             machine_at_63a1_init(const machine_t *);
 
 /* SiS 600 */
 extern int             machine_at_7sbb_init(const machine_t *);
+
+/* SiS 620 */
+#ifdef EMU_DEVICE_H
+extern const device_t  me99_device;
+#endif
+extern int             machine_at_me99_init(const machine_t *);
+#ifdef EMU_DEVICE_H
+extern const device_t  in620_device;
+#endif
+extern int             machine_at_in620_init(const machine_t *);
 
 /* SMSC VictoryBX-66 */
 extern int             machine_at_atc7020bxii_init(const machine_t *);
@@ -1607,10 +1794,14 @@ extern int             machine_at_p6bap_init(const machine_t *);
 extern int             machine_at_6via90ap_init(const machine_t *);
 extern int             machine_at_cuv4xls_init(const machine_t *);
 #ifdef EMU_DEVICE_H
+extern const device_t  cairo5_device;
+#endif
+extern int             machine_at_cairo5_init(const machine_t *);
+#ifdef EMU_DEVICE_H
 extern const device_t  ms6318_device;
 #endif
 extern int             machine_at_ms6318_init(const machine_t *);
-extern int             machine_at_cairo5_init(const machine_t *);
+extern int             machine_at_m790mr_init(const machine_t *);
 
 /* m_at_misc.c */
 extern int             machine_at_vpc2007_init(const machine_t *);
@@ -1652,9 +1843,11 @@ extern int             machine_is_pcjx(int m);
 #ifdef EMU_DEVICE_H
 extern const device_t  ps1_2011_device;
 extern const device_t  ps1_2121_device;
+extern const device_t  ps1_2133_device;
 #endif
 extern int             machine_ps1_m2011_init(const machine_t *);
 extern int             machine_ps1_m2121_init(const machine_t *);
+extern int             machine_ps1_m2133_init(const machine_t *);
 
 /* m_ps1_hdc.c */
 #ifdef EMU_DEVICE_H
@@ -1696,7 +1889,7 @@ extern int             machine_ps55_model_5540t_init(const machine_t *);
 extern int             machine_ps55_model_5550t_init(const machine_t *);
 extern int             machine_ps55_model_5550v_init(const machine_t *);
 
-/* m_tandy.c */
+/* m_tandy1k.c */
 extern int tandy1k_eeprom_read(void);
 #ifdef EMU_DEVICE_H
 extern const device_t  tandy_1000sx_video_device;
@@ -1710,6 +1903,22 @@ extern int             machine_tandy1000hx_init(const machine_t *);
 extern const device_t  tandy_1000sl_video_device;
 #endif
 extern int             machine_tandy1000sl2_init(const machine_t *);
+
+/* m_mindset.c */
+#ifdef EMU_DEVICE_H
+extern const device_t  kbc_mindset_device;
+extern const device_t  mindset_video_device;
+extern const device_t  mindset_sound_device;
+extern const device_t  keyboard_mindset_device;
+#endif
+extern int             machine_mindset_init(const machine_t *);
+
+/* m_tandy2k.c */
+#ifdef EMU_DEVICE_H
+extern const device_t  tandy_2000_device;
+extern const device_t  tandy_2000_video_device;
+#endif
+extern int             machine_tandy2000_init(const machine_t *);
 
 /* m_v86p.c */
 #ifdef EMU_DEVICE_H
@@ -1743,6 +1952,7 @@ extern const device_t  ibmxt86_device;
 #endif
 extern int             machine_ibmxt86_init(const machine_t *);
 extern int             machine_xt_americxt_init(const machine_t *);
+extern int             machine_xt_cp1000_init(const machine_t *);
 extern int             machine_xt_amixt_init(const machine_t *);
 extern int             machine_xt_ataripc3_init(const machine_t *);
 extern int             machine_xt_bw230_init(const machine_t *);
@@ -1756,6 +1966,7 @@ extern int             machine_xt_pcspirit_init(const machine_t *);
 extern int             machine_genxt_init(const machine_t *);
 extern int             machine_xt_glabios_init(const machine_t *);
 extern int             machine_xt_top88_init(const machine_t *);
+extern int             machine_xt_ergodata_init(const machine_t *);
 extern int             machine_xt_super16t_init(const machine_t *);
 extern int             machine_xt_super16te_init(const machine_t *);
 #ifdef EMU_DEVICE_H
@@ -1816,13 +2027,23 @@ extern int             machine_xt_iskra3104_init(const machine_t *);
 extern int             machine_xt_lxt3_init(const machine_t *);
 extern int             machine_xt_compaq_deskpro_init(const machine_t *);
 
+/* m_xt_ec1834.c */
+#ifdef EMU_DEVICE_H
+extern const device_t  ec1834_device;
+#endif
+extern int             machine_xt_ec1834_init(const machine_t *);
+
 /* m_xt_ibm5550.c */
 #ifdef EMU_DEVICE_H
 extern const device_t  ibm5550_device;
+extern const device_t  ibm5550m_device;
 extern const device_t  ibm5535_device;
+extern const device_t  ibm3477_device;
 #endif
 extern int             machine_xt_ibm5550_init(const machine_t *);
+extern int             machine_xt_ibm5550m_init(const machine_t *);
 extern int             machine_xt_ibm5535_init(const machine_t *);
+extern int             machine_xt_ibm3477_init(const machine_t *);
 
 /* m_xt_t1000.c */
 #ifdef EMU_DEVICE_H

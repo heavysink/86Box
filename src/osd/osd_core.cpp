@@ -26,13 +26,14 @@
 #include <86box/86box.h>
 extern "C"
 {
-#include <86box/machine.h>
 #include <86box/device.h>
+#include <86box/machine.h>
 #include <86box/version.h>
 #include <86box/mem.h>
 #include <86box/timer.h>
 #include <86box/fdd.h>
 #include <86box/cdrom_interface.h>
+#include <86box/cdrom_mke.h>
 #include <86box/scsi.h>
 #include <86box/scsi_device.h>
 #include <86box/cdrom.h>
@@ -44,6 +45,8 @@ extern "C"
 }
 #include <86box/plat.h>
 #include <86box/ui.h>
+#include <86box/runctl.h>
+#include <86box/media.h>
 
 #include "osd_core.hpp"
 #include "osd_explorer.hpp"
@@ -244,13 +247,14 @@ extern "C" void osd_core_log_push_c(const char *line)
 static const char *const floppy_exts[] = {
     ".0??", ".1??", ".??0",
     ".86f", ".cq?", ".ddi", ".dsk",
-    ".fdf", ".fdi", ".flp", ".hdm", ".im?", ".json", ".mfm", ".td0", ".vfd", ".xdf",
+    ".fdf", ".fdi", ".flp", ".hdm", ".im?", ".json", ".mfm", ".pfi", ".pri", ".psi", ".raw", ".scp",
+    ".td0", ".vfd", ".xdf",
     nullptr
 };
 
 /* .ccd/.nrg/.mdf not supported by backend; .mdx is encrypted MDS. */
 static const char *const cd_exts[] = {
-    ".iso", ".cue", ".toc", ".ccd", ".mds", ".mdx", ".aaruf", ".aaruformat", ".aif", nullptr
+    ".iso", ".cue", ".toc", ".ccd", ".mds", ".mdx", ".b5t", ".b6t", ".nrg", ".aaruf", ".aaruformat", ".aif", ".chd", nullptr
 };
 
 static const char *const rdisk_exts[] = {
@@ -351,20 +355,20 @@ static void mount_path(const char *path)
     pclog_toggle_suppr();
     switch (current_view) {
         case VIEW_FILE_FLOPPY:
-            floppy_mount(0, (char *) path, 0);
+            media_mount(MEDIA_FLOPPY, 0, path, 0, nullptr);
             break;
         case VIEW_FILE_CD:
         case VIEW_CD_FOLDER:
-            cdrom_mount(0, (char *) path);
+            media_mount(MEDIA_CDROM, 0, path, 0, nullptr);
             break;
         case VIEW_FILE_RDISK:
-            rdisk_mount(0, (char *) path, 0);
+            media_mount(MEDIA_RDISK, 0, path, 0, nullptr);
             break;
         case VIEW_FILE_CART:
-            cartridge_mount(0, (char *) path, 0);
+            media_mount(MEDIA_CARTRIDGE, 0, path, 0, nullptr);
             break;
         case VIEW_FILE_MO:
-            mo_mount(0, (char *) path, 0);
+            media_mount(MEDIA_MO, 0, path, 0, nullptr);
             break;
         default:
             pclog_toggle_suppr();
@@ -451,7 +455,9 @@ isFirstCdromAvailable(void)
         return false;
     if ((cdrom[0].bus_type == CDROM_BUS_SCSI) && !((machine_has_flags(machine, MACHINE_SCSI) > 0) || other_scsi_present) && (scsi_card_current[0] == 0) && (scsi_card_current[1] == 0) && (scsi_card_current[2] == 0) && (scsi_card_current[3] == 0))
         return false;
-    if ((cdrom[0].bus_type == CDROM_BUS_SONY || cdrom[0].bus_type == CDROM_BUS_MITSUMI || cdrom[0].bus_type == CDROM_BUS_MKE || cdrom[0].bus_type == CDROM_BUS_PHILIPS) && (cdrom_interface_current == 0))
+    if ((cdrom[0].bus_type == CDROM_BUS_SONY || cdrom[0].bus_type == CDROM_BUS_MITSUMI || cdrom[0].bus_type == CDROM_BUS_MKE || cdrom[0].bus_type == CDROM_BUS_PHILIPS) && (cdrom_interface_current == 0) &&
+        !cdrom_interface_has_owner(0) &&
+        !((cdrom[0].bus_type == CDROM_BUS_MITSUMI) && (machines[machine].init == machine_at_tandy_vis_init)))
         return false;
     if (cdrom[0].bus_type != 0) {
         return true;
@@ -575,6 +581,9 @@ open_browser(OsdView view)
     explorer_config.accept_label    = view_accept_label(view);
     explorer_config.mode            = (view == VIEW_CD_FOLDER) ? OsdExplorerMode::Directory : OsdExplorerMode::File;
     explorer_config.extension_globs = exts_for_view(view);
+    /* Archives mount as a FAT disk, or as a virtual ISO on a CD. */
+    explorer_config.archives        = (view == VIEW_FILE_FLOPPY) || (view == VIEW_FILE_CD) || (view == VIEW_FILE_RDISK) ||
+                                      (view == VIEW_FILE_MO);
     explorer_config.initial_path    = browser_initial_path(view);
 
     explorer.Open(explorer_config);
@@ -586,11 +595,11 @@ static void activate_menu_item(int idx, bool *close_osd)
     const MenuItem &mi = menu_items[idx];
 
     switch (mi.action) {
-        case ACT_EJECT_FLOPPY: floppy_eject(0);    return;
-        case ACT_EJECT_CD:     cdrom_eject(0);     return;
-        case ACT_EJECT_RDISK:  rdisk_eject(0);     return;
-        case ACT_EJECT_CART:   cartridge_eject(0); return;
-        case ACT_EJECT_MO:     mo_eject(0);        return;
+        case ACT_EJECT_FLOPPY: media_eject(MEDIA_FLOPPY, 0);    return;
+        case ACT_EJECT_CD:     media_eject(MEDIA_CDROM, 0);     return;
+        case ACT_EJECT_RDISK:  media_eject(MEDIA_RDISK, 0);     return;
+        case ACT_EJECT_CART:   media_eject(MEDIA_CARTRIDGE, 0); return;
+        case ACT_EJECT_MO:     media_eject(MEDIA_MO, 0);        return;
         case ACT_HARDRESET:    pc_reset_hard();    *close_osd = true; return;
         case ACT_FULLSCREEN:
             if (osd_host.toggle_fullscreen)
@@ -842,8 +851,6 @@ bool osd_core_build_ui(void)
     return keep_open && !dismissed;
 }
 
-int osd_percentage = 0;
-
 /* Single point of truth for whether the indicator layer has anything to show.
  * Indicators live alongside normal emulation, so this must never consult OSD
  * visibility. */
@@ -866,7 +873,7 @@ void osd_core_draw_indicators(void)
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
     if (ImGui::Begin("DrawWin", &open_ptr, window_flags)) {
-        ImGui::TextColored(ImVec4(0, 1, 0, 1.0), "%d%%", osd_percentage);
+        ImGui::TextColored(ImVec4(0, 1, 0, 1.0), "%d%%", runctl_speed());
         ImGui::End();
     }
 #endif

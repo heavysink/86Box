@@ -1,6 +1,8 @@
 # ATI Rage 128 graphics cards
 
-Three devices are available in the Display settings:
+Three devices are available in the Display settings. The Rage Fury MAXX
+is listed only in builds configured with `DEV_BRANCH` or `RAGE128_MAXX`
+on:
 
 | Device | Configuration name | Bus | Chip | Video memory |
 | --- | --- | --- | --- | --- |
@@ -9,13 +11,15 @@ Three devices are available in the Display settings:
 | ATI Rage Fury MAXX AGP | `ati_rage128_maxx` | AGP | two Rage 128 Pro chips, each 1002:5046 | 16 MB or 32 MB per chip |
 
 The three boards share one option table: memory size (default 32 MB),
-render threads (1, 2, 3, 4, 6 or 8, default 2), realtime pacing (off by
-default), the span recompiler (on by default, offered only on arm64 and
-x86-64 hosts) and the GPU raster backend (off by default, offered only on
-builds with the Vulkan headers). A Rage Fury Pro or Xpert 128 added as a
-second video card is strapped as "not the system VGA controller": it
-decodes no legacy VGA I/O or memory and the driver reaches it through its
-PCI apertures only. The MAXX's first chip always decodes VGA.
+render threads (1, 2, 3 or 4, default 2; a saved value above 4 is migrated
+to 4 in the configuration and logged), the span recompiler (on by default,
+offered only on arm64 and x86-64 hosts) and the GPU raster backend (off by
+default, offered only on builds with the Vulkan headers). A Rage Fury Pro
+or Xpert 128 added as a second video card is strapped as "not the system
+VGA controller": it decodes no legacy VGA I/O or memory and the driver
+reaches it through its PCI apertures only. The Rage Fury MAXX follows
+the same rule: as the first video card its first chip decodes VGA, as a
+second video card neither chip does.
 
 ## Supplied ROMs
 
@@ -67,13 +71,15 @@ The device lives in `src/video/vid_ati_rage128*.c` with its headers in
 the device shell, the legacy VGA path, the display block, surface
 access, the overlay, the 2D engine, the command processor, the 3D
 engine, the parallel rasterizer, the span recompiler, the GPU backend
-and its four compute kernels, the MPEG block and the MAXX pairing, plus
+and its four compute kernels, the MPEG block, the multimedia I2C
+master, the descriptor-list bus master and the MAXX pairing, plus
 two diagnostic files (a draw-state census and fence telemetry). Register
 behavior follows the RAGE 128 PRO Register Reference Guide, the RAGE 128
 Software Development Guide, the RAGE 128 VR / RAGE 128 GL Graphics
 Controller Specifications (the chip specification, for the board straps
-and the block overviews) and the two 1999 register supplements
-(Multimedia Registers, and Registers for CCE 3D Packets). Where those
+and the block overviews) and the three 1999 register supplements
+(Multimedia Registers, Bus Master Registers, and Registers for CCE 3D
+Packets). Where those
 leave a datapath detail out, the sources say which earlier document (the
 RAGE PRO Programmer's Guide) or which open-source driver supplied it:
 the Linux r128 DRM, Mesa's r128 driver and xf86-video-r128, the XFree86
@@ -105,20 +111,38 @@ Extended overscan in VGA modes is not modeled.
 and clocks (the reference oscillator and dividers come from the PLL
 information block of each board's BIOS image, 27 MHz on the AGP boards
 and 29.5 MHz on the PCI board), the extended CRTC, the DAC and palette,
-the hardware cursor, page flips, scanout and the realtime pacer. In VGA
-mode the core's own timings drive the display; in extended mode this
-file derives the core's timings, pixel format and scan address from the
-chip's CRTC registers, including interlaced and double-scanned modes and
-tiled scanout. The 256-entry palette stays in the pixel path at every
-depth, which is how gamma ramps reach 15 and 16 bpp modes. The 64x64
-hardware cursor uses the image format the Software Development Guide
-gives. A page flip through the CRTC offset register is latched at the
-flip point, with the offset lock honored. The monitor
-DDC channel is bit-banged through the monitor id GPIO register and
-serves 86Box's shared monitor EDID, so the driver reads the monitor's
-mode list. The video input port is not emulated: its field counters read
-zero and automatic snapshots never fire, while a manual snapshot works.
-The memory checkerboarding controls are stored and read back only.
+the hardware cursor, page flips, scanout and the emulation speed window
+that measures the emulation speed at a vertical sync once at least 250 ms
+of wall time has passed, and logs it when `RAGE128_LOG` is on. In VGA mode the core's own timings drive the
+display; in extended mode this file derives the core's timings, pixel
+format and scan address from the chip's CRTC registers, including
+interlaced and double-scanned modes and tiled scanout. The 256-entry
+palette stays in the pixel path at every depth, which is how gamma ramps
+reach 15 and 16 bpp modes. The 64x64 hardware cursor uses the image
+format the Software Development Guide gives. A page flip through the
+CRTC offset register is latched at the flip point, with the offset lock
+honored. The monitor DDC channel is bit-banged through the monitor id
+GPIO register, so the driver reads the monitor's mode list from its EDID.
+The video input port is not emulated: its
+field counters read zero and automatic snapshots never fire, while a
+manual snapshot works. The memory checkerboarding controls are stored
+and read back only.
+
+By default every Rage 128 board, both MAXX chips included, presents a
+monitor of its own on that channel, the high-resolution CRT EDID kept in
+the shared DDC code (`src/video/vid_ddc.c`), in place of 86Box's regular
+built-in monitor, which other cards keep. It describes a CRT
+named "86Box R128v6" in one EDID 1.3 block: preferred timing 1600x1200
+at 75 Hz, standard timings up to 2048x1536 at 60 Hz, and range limits of
+50-150 Hz vertical, 30-108 kHz horizontal and a 300 MHz pixel clock.
+With it the Windows 98, Windows 2000 and Windows XP drivers offer
+2048x1536 and scan it unpanned. The 128-byte block sits in a 128-byte
+EEPROM, so a read past its end repeats it. A custom EDID file chosen
+under Settings, Display, Monitor EDID, Custom still takes precedence; if
+that file cannot be read, 86Box reports it and the board falls back to
+its own monitor. To give a Rage 128 the regular 86Box monitor instead,
+use Export next to Default to save the regular EDID to a file, then pick
+Custom and select that file.
 
 `vid_ati_rage128_mem.c` and the bus helpers in `vid_ati_rage128_pm4.c`
 give the engines one 64 MB card address space: the lower 32 MB is the
@@ -143,11 +167,12 @@ blend. The Pro register guide describes only the color conversion
 register from this block; the field layouts come from the Multimedia
 Registers supplement and from what xf86-video-r128 writes for Xv, and
 the subpicture registers, which no public document lays out, are modeled
-from what ATI's Windows driver writes. The compositor is a model of the
-result, not of the chip's datapath: it takes the nearest source pixel
-and line, where the chip filters with two- and four-tap filters. The
-filter coefficients, the programmable color conversion matrix, the
-deinterlacing pattern and tiled source surfaces are not modeled.
+from what ATI's Windows driver writes. The compositor runs the chip's
+two- and four-tap filters with the hard-coded or programmed
+coefficients, or takes the nearest source sample where the nearest-pick
+bits ask for it, follows the deinterlace pattern, reads tiled source
+surfaces and makes one output per ECP clock; the programmable color
+conversion matrix is not modeled.
 
 `vid_ati_rage128_2d.c` is the 2D GUI engine, a C interpreter for the 2D
 datapath: solid and pattern paints, screen-to-screen and host-data
@@ -160,25 +185,39 @@ where the Software Development Guide leaves it open. The packed YUV
 byte order, the YUV to RGB equations and the effect of the destination
 tile bits are taken from the RAGE PRO Programmer's Guide, which the
 Rage 128 guides leave out, and the source says so at each spot.
+PAINT packets read each corner coordinate as signed 16-bit, so a right
+edge of 0x7fff clips to the scissor, as ATI's Windows 95 driver expects.
+The SDK's sign-extended -8192 to 8191 coordinates retain their values;
+the wider decode is modeled.
 
 `vid_ati_rage128_pm4.c` is the CCE command processor. The drivers submit
 2D and 3D work as PM4 packets in a ring buffer in system memory; the
 device reads the ring by bus mastering, parses type 0, 1, 2 and 3
 packets, follows indirect buffers, and writes its read pointer back to
 the host address the driver polls. The written-back pointer is the
-retire pointer, where execution is, not the fetch pointer, so a driver
-that recycles a command buffer once the pointer has passed it does not
-overwrite work not yet drawn. Execution is split across two threads, as
-the Voodoo command FIFO is: on every write to the ring's write pointer
-the CPU thread copies the new ring dwords into a FIFO inside the device,
-and a CCE thread pops, parses and runs them; engine idle and reset, the
-busy bits the drivers poll and the engine-idle interrupt come from that
-FIFO's state. An indirect-buffer chain that submits itself again is
-treated as a hung engine until the driver resets it. The CCE microcode
-RAM is not modeled: the drivers' microcode loads are accepted and read
-back as zero, and packets run as C code. The write-pointer delay
-register is stored but the delay is not modeled, since the fetch happens
-at the write itself.
+retire pointer, held before the oldest deferred draw until its raster
+batch is flushed, so a driver that recycles a command buffer once the
+pointer has passed it does not overwrite work not yet drawn. The pointer
+catches up after the idle flush, on starvation inside a packet and in a
+WAIT_UNTIL stall; a draw that resumes after starvation starts its hold
+at the released position. Command-stream GUI_SCRATCH_REG0-5 fences,
+including writes through MM_INDEX / MM_DATA, become visible after the
+batch flush and its AGP color and depth write-back. GUI reset, full PM4
+reset and read-pointer writes clear the retirement hold atomically. Full
+PM4 reset clears pending scratch fences under the raster flush lock; GUI
+reset drops them with the abandoned batch while the executor is parked.
+Execution is split across two threads, as the Voodoo command FIFO is: on
+every write to the ring's write pointer the CPU thread copies the new
+ring dwords into a FIFO inside the device, and a CCE thread pops, parses
+and runs them. The busy bits the drivers poll account for FIFO,
+executing, hung and deferred raster work, plus unfetched ring work; the
+engine-idle interrupt follows FIFO exhaustion and the deferred-batch
+flush. An indirect-buffer chain that submits itself again is treated as
+a hung engine until the driver resets it. The CCE microcode RAM is not
+modeled: the drivers' microcode loads are accepted and read back as
+zero, and packets run as C code. The write-pointer delay register is
+stored but the delay is not modeled, since the fetch happens at the
+write itself.
 
 `vid_ati_rage128_3d.c` is the 3D engine: the CCE 3D state registers and
 the 3D type-3 packets, the register latch, the vertex walks of the draw
@@ -218,6 +257,71 @@ and the source cites the routine for each piece. The inverse DCT is the
 double-precision reference transform IEEE 1180 measures against: the
 driver's model carries two different integer routines, so neither is
 taken as the chip's.
+
+`vid_ati_rage128_i2c.c` is the chip's hardware-assisted I2C master, the
+bus the chip uses to program multimedia parts such as video decoders and
+TV tuners: a 16-entry byte buffer behind I2C_DATA, byte counts and an
+enable in I2C_CNTL_1, and a GO bit plus DONE, NACK and HALT status in
+I2C_CNTL_0, with the I2C interrupt in GEN_INT_STATUS. A transfer runs to
+its end inside the write that starts it. The master has its own I2C bus,
+separate from the monitor DDC lines. On a board with nothing on it every
+transfer that sends a byte ends with the address not acknowledged, the
+way a card with no tuner or decoder answers, so a client sees no part at
+that address; the All-In-Wonder 128 and the MAXX attach their parts to
+it. The field layouts come from the Multimedia Registers
+supplement and the programming sequence from the Video Capture
+programmer's guide supplement.
+
+`vid_ati_rage128_bm.c` is the chip's descriptor-list bus master, which
+moves blocks between system memory and the frame buffer without the CPU.
+A client builds a table of four-dword descriptors in system memory (frame
+buffer offset, physical system address, a command dword with the byte
+count and an end-of-list bit, and a reserved dword), then writes the
+table's address and a trigger to one of the four VIP channel registers,
+BM_VIP0_BUF to BM_VIP3_BUF. Trigger 0 copies system memory to the frame
+buffer and trigger 1 the other way; the end of the list sets the bus
+master interrupt in GEN_INT_STATUS. The list runs to its end inside the
+write that starts it, only while the PCI command register and BUS_CNTL
+allow bus mastering, and its frame buffer stores take the same path as
+CPU stores through the linear aperture, so the screen and the GPU
+backend see them. A start written by a ring packet runs on
+the emulation thread at its next register read. The other triggers, the
+capture buffers and the GUI channel are stored and start nothing. The
+register fields come from the Bus Master Registers supplement and the
+descriptor layout and start sequence from the Software Development
+Guide.
+
+`vid_ati_rage128_cap.c` is the chip's video capture engine: two capture
+units, CAP0 and CAP1, that store fields from a video decoder on the
+board into the frame buffer, with CAP_INT_CNTL, CAP_INT_STATUS and the
+capture-active bits of GEN_INT_STATUS. A decoder model attaches to one
+byte lane of the capture port through `vid_ati_rage128_cap.h`; each lane
+then has a field timer that, at every field boundary, stores the field
+that ended into the buffer its unit picked and asks the decoder for the
+next one. A unit captures only while it is enabled, its FCP_CNTL clock
+select names the decoder's clock pad and VIDEOMUX_CNTL routes the lane.
+The buffer types and modes, the capture windows, one-shot capture of a
+field, the two packed YUV orders with signed chroma, BUF_STATUS and the
+interrupts are modeled; scaling, mirroring, VBI and ANC capture and the
+16-bit port are not. Only the All-In-Wonder 128 attaches a decoder; on
+every other board the registers are storage and no timer runs. The fields
+come from the Multimedia Registers supplement and the programming model
+from the Video Capture programmer's guide supplement.
+
+`vid_ati_rage128_aiw.c` wires the All-In-Wonder 128's TV parts to the
+chip: the Bt829A video decoder at 8Ah, the FI1236 MK2 tuner at C6h and
+the TDA9850 stereo decoder at B4h on the chip's I2C bus, and the
+decoder's 8-bit port on the low byte of the capture port, clocked from
+PCLK. The decoder's input multiplexer picks the tuner's output (MUX0) or
+the S-Video and composite inputs (MUX1, MUX2), which receive the 86Box
+video input; the tuner receives the station it is tuned to. At every
+field the decoder decodes one field, and when a capture unit listens and
+the decoder sends 8-bit ByteStream with sync codes, the engine stores
+it. Bits 1:0 of the decoder's output port switch the board's audio out,
+cabled to the sound card's line in, between the audio-in connector (0),
+the tuner's sound through the TDA9850 (1) and nothing (2, 3). The
+addresses come from ATI's capture drivers; the audio switch, read from
+those drivers and GATOS, is modeled.
 
 `vid_ati_rage128_maxx.c` is the MAXX board: two chip instances plus the
 logic between them. The two chips share one monitor connector, and the
@@ -306,11 +410,20 @@ recover from, the backend logs why and turns itself off and the CPU
 lanes carry on, still on the one render thread the GPU request set.
 Some steps are optional: without the device-local VRAM mirror the
 kernels address the host import instead.
+If instance entry-point resolution fails, the backend looks up
+vkDestroyInstance directly, destroys the instance when that lookup
+succeeds and clears the instance handle.
 
 ## Environment switches
 
 Every Rage 128 environment switch the device reads, taken from the
 source. All are development switches; none is needed to use the device.
+
+Logging:
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `RAGE128_LOG` | `1`, `0` | Turns the device's routine log lines on or off for the session: mode changes, the emulation speed window line, startup and close summaries, and the lines the profiling switches below produce. Off by default; a build configured with `ENABLE_RAGE128_LOG` defaults to on. Failures (no Vulkan, a stuck fence, a verify mismatch, an unhandled packet) are logged either way. |
 
 Lane selection:
 
@@ -337,7 +450,6 @@ Performance tuning:
 | `R128_GPU_PRECOMP_THREADS` | integer | Number of compile threads, taken verbatim and clamped to 1 to 16. The default is the processor count minus two, bounded by free memory and by six. |
 | `R128_GPU_DEVICE` | index | Forces the physical device at that index in enumeration order; an index out of range is logged and ignored. |
 | `R128_GPU_LOADER` | nonzero | On macOS, uses the Vulkan loader instead of opening MoltenVK directly, to diagnose or work around a problem with the direct open. |
-| `R128_PACE_BAND` | percent, 0 to 100 | How far emulated time may fall behind real time before the realtime pacer acts; default 0.5. |
 
 Profiling and telemetry:
 
@@ -347,8 +459,8 @@ Profiling and telemetry:
 | `R128_GPU_PROF` | nonzero | Collects the backend's timing profile (wall time and the capture, sort, record, wait and drain phases) and logs it at close. Also on whenever telemetry is on. |
 | `R128_GPU_TELEMETRY` | nonzero | Writes every line the backend logs to `r128-gpu-telemetry.log` in the machine's folder as well, flushed per line, starting with the 86Box version, the host platform and the guest CPU and including the Vulkan device choice, so a report needs no log launch and a hang still leaves everything up to its last line. |
 | `R128_GPU_SYNC_TELEMETRY` | nonzero; a value containing `/` is the CSV path | Counts, on the CPU renderer paths, how often a segment-batched GPU backend would have to wait, by class, with one CSV row per vertical blank that counted anything (`r128_synctel.csv` in the working directory by default) and a summary at close. With the GPU backend also on it turns off asynchronous present, present snapshots and the GPU 2D queue, so that run does not behave like a normal one. |
-| `R128_MMIO_PROF` | nonzero | Times register reads and writes into the register fields of the pacer's per-window log line. |
-| `R128_SLICE_PROF` | nonzero | Times scanout rendering, the SVGA poll and the ring pump into the matching fields of the pacer's per-window log line. |
+| `R128_MMIO_PROF` | nonzero | Times register reads and writes into the register fields of the emulation speed window's log line. |
+| `R128_SLICE_PROF` | nonzero | Times scanout rendering, the SVGA poll and the ring pump into the matching fields of the emulation speed window's log line. |
 | `R128_STATE_CENSUS` | nonzero; a value containing `/` is the output path | Records up to 16384 distinct 3D draw states the guest uses (states past that are only counted), how many primitives used it and which lane would take it (the recompiler's verdict and the GPU kernel id), and writes one line per state at close, to `r128_census.txt` in the machine's folder by default; a relative path is taken from the machine's folder too. |
 | `R128_MAXX_LOG` | nonzero | On the MAXX, logs the pad writes, connector switches, raster-lock changes and the BIOS scratch register of both chips. |
 
@@ -379,8 +491,7 @@ Known limits:
   fetch happens at the write-pointer write.
 - The CCE microcode RAM is not modeled; packets run as C code.
 - Setup driven by CPU writes of the 3D vertex registers is not modeled.
-- The overlay takes the nearest source sample; its filters, color matrix,
-  deinterlacing and tiled sources are not modeled.
+- The overlay's programmable color conversion matrix is not modeled.
 - The video input port is not emulated, and extended overscan in VGA
   modes and memory checkerboarding are not modeled.
 - The 16-bit pseudocolor texture type samples as opaque white.
@@ -398,7 +509,9 @@ Known limits:
 
 ## Verification
 
-With `BUILD_TESTING=ON`, `tests/README.md` describes the six CTest rows:
+With `BUILD_TESTING=ON` and GCC or Clang, `tests/README.md` describes up
+to six CTest rows (GpuKernels needs the Vulkan loader and glslc, and
+ReplaySynth needs Python 3):
 `Rage128.Registers.Stock`, `Rage128.Registers.JitVerify` and
 `Rage128.Registers.GpuVerify` run the host-side register harness, which
 instantiates the device on the host and checks register readback, reset

@@ -17,9 +17,9 @@ namespace {
 std::map<std::string, std::vector<uint8_t>> rom_files;
 midi_device_t *output;
 bool isa = true;
-int output_rate, output_bytes, audio_buffers;
+int output_rate, output_samples, audio_buffers;
 bool capture_audio;
-std::vector<float> captured_audio;
+std::vector<int16_t> captured_audio;
 const device_t *added_device;
 int configured_base = 0x330, configured_irq = 2;
 uint16_t installed_base;
@@ -29,7 +29,8 @@ void *io_priv;
 }
 
 extern "C" {
-int machine, sound_is_float = 1, midi_output_device_current;
+int machine, midi_output_device_current;
+uint8_t MIDI_evt_len[256];
 
 FILE *rom_fopen(const char *path, char *)
 {
@@ -48,15 +49,15 @@ FILE *rom_fopen(const char *path, char *)
 }
 int machine_has_bus(int, uintptr_t bus) { return isa ? !!(bus & MACHINE_BUS_ISA) : !!(bus & MACHINE_BUS_MCA); }
 void pclog(const char *, ...) {}
-void al_set_midi(int rate, int bytes) { output_rate = rate; output_bytes = bytes; }
+void al_set_midi(int rate, int samples) { output_rate = rate; output_samples = samples; }
 void midi_out_init(midi_device_t *device) { output = device; }
-void givealbuffer_common(const void *buffer, uint8_t src, int size)
+void sound_give(const void *buffer, uint8_t src, int size)
 {
     EXPECT_EQ(src, I_MIDI);
     EXPECT_EQ(size, 1280);
     ++audio_buffers;
-    if (capture_audio && sound_is_float) {
-        const auto *samples = static_cast<const float *>(buffer);
+    if (capture_audio) {
+        const auto *samples = static_cast<const int16_t *>(buffer);
         captured_audio.insert(captured_audio.end(), samples, samples + size);
     }
 }
@@ -68,8 +69,12 @@ uint64_t TIMER_USEC = 1ULL << 32, tsc;
 void fatal(const char *, ...) { abort(); }
 void midi_clear_buffer(void) {}
 void midi_reset(void) {}
-void midi_raw_out_byte(uint8_t byte) { if (output) output->write(byte); }
-void midi_raw_out_rt_byte(uint8_t byte) { midi_raw_out_byte(byte); }
+// Deliver the MPU FIFO synchronously in these device-level tests.
+void midi_tx_init(midi_tx_t *tx, uint8_t *, unsigned size, void (*)(void *), void *) { tx->size = size; }
+void midi_tx_reset(midi_tx_t *tx) { tx->count = 0; }
+midi_t *midi_in;
+void midi_stream_write(midi_t *, uint8_t byte) { if (output) output->write(byte); }
+void midi_tx_write(midi_tx_t *tx, uint8_t byte) { midi_stream_write(&tx->stream, byte); }
 void midi_in_handler(int, void (*)(void *, uint8_t *, uint32_t),
                      int (*)(void *, uint8_t *, uint32_t, int), int (*)(void *), void *) {}
 void picint_common(uint16_t, int, int, uint8_t *) {}
@@ -106,7 +111,6 @@ protected:
     void SetUp() override
     {
         isa = true;
-        sound_is_float = 1;
         output = nullptr;
         audio_buffers = 0;
         capture_audio = false;
@@ -166,14 +170,13 @@ TEST_F(SCC1, RejectsMachinesWithoutISA)
     EXPECT_EQ(added_device, nullptr);
 }
 
-TEST_F(SCC1, StartsAndReopensBothAudioFormats)
+TEST_F(SCC1, StartsAndReopensStereoOutput)
 {
-    for (int floating : {0, 1}) {
-        sound_is_float = floating;
+    for (int attempt = 0; attempt < 2; ++attempt) {
         ASSERT_NE(StartSynthetic(), nullptr);
         ASSERT_NE(output, nullptr);
         EXPECT_EQ(output_rate, 64000);
-        EXPECT_EQ(output_bytes, 1280 * (floating ? 4 : 2));
+        EXPECT_EQ(output_samples, 1280);
         // 29 slots plus one overhead slot, with 2x oversampling: 64 kHz.
         PCM_Write(scc1->emu.GetPCM(), 0x3d, 28);
         PCM_Write(scc1->emu.GetPCM(), 0x3c, 0x40);
@@ -204,6 +207,20 @@ TEST_F(SCC1, PassesRawMidiAndDoesNotOverwriteFullUART)
     output->write(0xaa);
     EXPECT_EQ(mcu.uart_write_ptr, uart_buffer_size - 1);
     EXPECT_EQ(mcu.uart_buffer[0], 0x90);
+}
+
+TEST_F(SCC1, AcceptsHostMidiCommands)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    uint8_t msg[] = {0xb0, 123, 0, 0};
+    uint8_t reset[] = {0xf0, 0x41, 0xf7};
+    MIDI_evt_len[0xb0] = 3;
+    output->play_msg(msg);
+    output->play_sysex(reset, sizeof(reset));
+    auto &mcu = scc1->emu.GetMCU();
+    ASSERT_EQ(mcu.uart_write_ptr, 6u);
+    EXPECT_EQ(memcmp(mcu.uart_buffer, msg, 3), 0);
+    EXPECT_EQ(memcmp(mcu.uart_buffer + 3, reset, sizeof(reset)), 0);
 }
 
 TEST_F(SCC1, ForcesIndependentMPUAndPreservesOtherBackends)
@@ -364,7 +381,7 @@ TEST_F(SCC1, ExternalRomPlayback)
             const double sample = captured_audio[i] - mean[i & 1];
             energy += sample * sample;
         }
-        return sqrt(energy / captured_audio.size());
+        return sqrt(energy / captured_audio.size()) / 32768.0;
     };
     run(300);
     ASSERT_FALSE(scc1->failed);

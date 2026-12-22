@@ -10,7 +10,7 @@
  *
  *          Only 86Box core plumbing lives here, no device behavior. The
  *          device sources are the production files; everything they call
- *          outward lands here, or in src/unix/unix_thread.c for the
+ *          outward lands here, or in src/plat/thread_posix.c for the
  *          thread primitives. The replay harness builds this file too.
  *
  *          The vectors rely on two deliberate stub behaviors:
@@ -26,7 +26,9 @@
  *
  *          Copyright 2026 skiretic.
  */
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +45,7 @@
 #include <86box/device.h>
 #include <86box/io.h>
 #include <86box/mem.h>
+#include <86box/agpgart.h>
 #include <86box/pci.h>
 #include <86box/plat.h>
 #include <86box/rom.h>
@@ -61,10 +64,18 @@ uint64_t  tsc;
 void     *cpu_f = NULL; /* no guest CPU: the telemetry header skips its line */
 void     *cpu_s = NULL;
 double    cpuclock = 100000000.0;
+int       cpu_pci_speed = 33333333; /* a 66 MHz host bus: PCI at half */
+int       cpu_agp_speed = 66666667; /* and AGP at the bus clock       */
 uint32_t  mem_size = 8192; /* KB; GART tables and rings live in ram[] */
 uint8_t  *ram;
-monitor_t monitors[MONITORS_NUM];
-int       monitor_index_global = 0;
+static monitor_t display_monitor;
+monitor_t *video_monitor_pending = &display_monitor;
+/* The emulator's CPU-thread mark, set on that thread when it starts. No
+   harness thread is the emulator's CPU thread, so it stays 0 on all of
+   them: device code that keys work to it, such as the write-back
+   hand-off answered from the vertical blank callbacks, leaves that work
+   to the harness's own register reads and engine waits. */
+__thread int is_cpu_thread = 0;
 uint32_t *video_15to32;
 uint32_t *video_16to32;
 
@@ -109,7 +120,14 @@ device_get_config_int(const char *s)
         return harness_cfg_recompiler;
     if (!strcmp(s, "gpu_fold"))
         return 1; /* the device default: folded pipelines on */
-    return 0; /* realtime_pacing, gpu_raster, gpu_2d_verify */
+    return 0; /* gpu_raster, gpu_2d_verify */
+}
+
+void
+device_set_config_int(const char *s, int val)
+{
+    if (!strcmp(s, "render_threads"))
+        harness_cfg_render_threads = val;
 }
 
 int
@@ -137,9 +155,43 @@ path_abs(char *path)
 #endif
 }
 
+/* Opens of a file directly in a filesystem root, counted whether or not
+   the open succeeds. No device file belongs there, and a vector pins the
+   count at zero: an empty directory joined with a file name lands in the
+   root, which on Windows is the root of the current drive and is often
+   writable, so every harness process would share that one file. The
+   GPU backend saves its caches from a worker thread too, hence the
+   atomic counter. */
+static atomic_int harness_root_fopens;
+
+int
+harness_root_fopen_count(void)
+{
+    return atomic_load(&harness_root_fopens);
+}
+
+static int
+harness_path_at_root(const char *path)
+{
+    const char *p = path;
+
+#ifdef _WIN32
+    if (p[0] && p[1] == ':')
+        p += 2;
+    if (*p != '/' && *p != '\\')
+        return 0;
+    p++;
+    return *p && !strchr(p, '/') && !strchr(p, '\\');
+#else
+    return p[0] == '/' && p[1] && !strchr(p + 1, '/');
+#endif
+}
+
 FILE *
 plat_fopen(const char *path, const char *mode)
 {
+    if (harness_path_at_root(path))
+        atomic_fetch_add(&harness_root_fopens, 1);
     return fopen(path, mode);
 }
 
@@ -234,10 +286,6 @@ int (*harness_bm_read_hook)(uint32_t addr, uint8_t *dst, uint32_t len);
    satisfies or blocks the write. null for the register harness. */
 void (*harness_bm_write_hook)(uint32_t addr, uint32_t len);
 
-/* Pacing vectors install a barrier around the activity sample to control
-   producer timing. null lets other harness runs sample without a barrier. */
-void (*harness_pace_sample_hook)(void *dev, int phase) = NULL;
-
 void
 harness_ram_alloc(void)
 {
@@ -253,6 +301,21 @@ harness_ram_ok(uint32_t addr, uint32_t len)
         return 0;
     }
     return 1;
+}
+
+/* Host pointer into ram[] for a page-granular device read, the core
+   agpgart_bus_ptr. The register harness, whose dma_bm_read reads the same
+   ram[], serves the pointer so the fast path runs; a replay (read hook
+   set) returns NULL so every read goes through the hook as recorded. An
+   out-of-bounds page is NULL too, and dma_bm_read then counts the stray. */
+const uint8_t *
+agpgart_bus_ptr(uint32_t addr, uint32_t len)
+{
+    if (harness_bm_read_hook || (ram == NULL) || !len
+        || (((addr & 0xfffu) + len) > 0x1000u)
+        || ((uint64_t) addr + len > ((uint64_t) mem_size << 10)))
+        return NULL;
+    return ram + addr;
 }
 
 void
@@ -281,9 +344,30 @@ dma_bm_write(uint32_t PhysAddress, const uint8_t *DataWrite, uint32_t TotalSize,
     memcpy(ram + PhysAddress, DataWrite, TotalSize);
 }
 
+/* The emulation thread, the one that registers the card (pci_add_card).
+   The emulator's I/O handler table and memory tables belong to it: the
+   processor reads them with no lock. Every I/O or memory handler change
+   made from another thread is counted in harness_maps_offthread, and
+   every change made from the emulation thread in harness_maps_calls, so
+   a vector can pin the first at zero and see the second move. */
+static pthread_t harness_cpu_thread;
+static int       harness_cpu_thread_set;
+uint64_t         harness_maps_offthread;
+uint64_t         harness_maps_calls;
+
+static void
+harness_map_call(void)
+{
+    if (harness_cpu_thread_set && !pthread_equal(pthread_self(), harness_cpu_thread))
+        harness_maps_offthread++;
+    else
+        harness_maps_calls++;
+}
+
 /* ---- I/O registration: the harness calls the device's handlers directly,
    so only WHICH ports carry a handler is recorded (a per-port count, the
-   real table is a list). Memory-mapping registration stays inert. ---- */
+   real table is a list). Memory-mapping registration stays inert apart
+   from the thread count above. ---- */
 static uint8_t harness_io_map[0x10000];
 
 int
@@ -299,6 +383,7 @@ io_sethandler(uint16_t base, uint16_t size,
               void (*outb)(uint16_t, uint8_t, void *), void (*outw)(uint16_t, uint16_t, void *),
               void (*outl)(uint16_t, uint32_t, void *), void *priv)
 {
+    harness_map_call();
     (void) inb; (void) inw; (void) inl;
     (void) outb; (void) outw; (void) outl; (void) priv;
     for (uint32_t p = base; p < (uint32_t) base + size && p < 0x10000; p++)
@@ -312,6 +397,7 @@ io_removehandler(uint16_t base, uint16_t size,
                  void (*outb)(uint16_t, uint8_t, void *), void (*outw)(uint16_t, uint16_t, void *),
                  void (*outl)(uint16_t, uint32_t, void *), void *priv)
 {
+    harness_map_call();
     (void) inb; (void) inw; (void) inl;
     (void) outb; (void) outw; (void) outl; (void) priv;
     for (uint32_t p = base; p < (uint32_t) base + size && p < 0x10000; p++)
@@ -348,6 +434,7 @@ mem_mapping_set_handler(mem_mapping_t *mapping,
                         void (*write_b)(uint32_t, uint8_t, void *), void (*write_w)(uint32_t, uint16_t, void *),
                         void (*write_l)(uint32_t, uint32_t, void *))
 {
+    harness_map_call();
     if (mapping) {
         mapping->read_b  = read_b;
         mapping->read_w  = read_w;
@@ -368,6 +455,7 @@ mem_mapping_set_p(mem_mapping_t *mapping, void *priv)
 void
 mem_mapping_set_addr(mem_mapping_t *mapping, uint32_t base, uint32_t size)
 {
+    harness_map_call();
     if (mapping) {
         mapping->base    = base;
         mapping->size    = size;
@@ -378,6 +466,7 @@ mem_mapping_set_addr(mem_mapping_t *mapping, uint32_t base, uint32_t size)
 void
 mem_mapping_enable(mem_mapping_t *mapping)
 {
+    harness_map_call();
     if (mapping)
         mapping->enable = 1;
 }
@@ -385,6 +474,7 @@ mem_mapping_enable(mem_mapping_t *mapping)
 void
 mem_mapping_disable(mem_mapping_t *mapping)
 {
+    harness_map_call();
     if (mapping)
         mapping->enable = 0;
 }
@@ -396,6 +486,30 @@ void (*harness_pci_write)(int func, int addr, int len, uint8_t val, void *priv);
 void   *harness_pci_priv;
 int     harness_irq_level; /* current INTA line state */
 
+/* The PIC and PCI interrupt code of the emulator takes no lock, so only
+   the emulation thread may drive an interrupt line. Here that thread is
+   the one that registers the card; every line update made from any
+   other thread is counted, so a vector can pin the count at zero. */
+uint64_t         harness_irq_offthread;
+
+/* The svga core belongs to the emulation thread as well: its timing
+   state is read by the line poll, which takes no lock. Every call into
+   it made from another thread is counted the same way, and the calls
+   made from the emulation thread are counted too, so a vector can see
+   a deferred call land. */
+uint64_t harness_svga_offthread;
+uint64_t harness_svga_recalc_calls;
+uint64_t harness_svga_ramdac_calls;
+
+static void
+harness_svga_call(uint64_t *calls)
+{
+    if (harness_cpu_thread_set && !pthread_equal(pthread_self(), harness_cpu_thread))
+        harness_svga_offthread++;
+    else
+        (*calls)++;
+}
+
 void
 pci_add_card(uint8_t add_type,
              uint8_t (*read)(int func, int addr, int len, void *priv),
@@ -403,6 +517,8 @@ pci_add_card(uint8_t add_type,
              void *priv, uint8_t *slot)
 {
     (void) add_type;
+    harness_cpu_thread     = pthread_self();
+    harness_cpu_thread_set = 1;
     harness_pci_read  = read;
     harness_pci_write = write;
     harness_pci_priv  = priv;
@@ -425,6 +541,8 @@ void
 pci_irq(uint8_t slot, uint8_t pci_int, int level, int set, uint8_t *irq_state)
 {
     (void) slot; (void) pci_int; (void) level;
+    if (harness_cpu_thread_set && !pthread_equal(pthread_self(), harness_cpu_thread))
+        harness_irq_offthread++;
     harness_irq_level = !!set;
     *irq_state        = !!set;
 }
@@ -438,21 +556,40 @@ plat_delay_ms(uint32_t count)
 
 static char harness_cache_dir[1024];
 
+/* Loader probes run in several harness processes at once, so each needs a
+   directory no other process can be handed. Directory creation is the only
+   atomic step: it fails with "already exists" rather than reusing a name.
+   On Windows the name carries the process id, which no other live process
+   has, plus a serial number that steps past any directory left behind by an
+   earlier process with the same id. A temporary file name is not usable
+   here: it must be deleted before a directory can take its place, and in
+   that gap another process can be handed the same name. */
 int
 harness_gpu_cache_begin(void)
 {
     if (harness_cache_dir[0])
         return 0;
 #ifdef _WIN32
-    char temp[MAX_PATH], path[MAX_PATH];
+    static unsigned serial;
+    char  temp[MAX_PATH];
+    DWORD n = GetTempPathA(sizeof(temp), temp);
 
-    if (!GetTempPathA(sizeof(temp), temp)
-        || !GetTempFileNameA(temp, "r128", 0, path))
+    if (!n || n >= sizeof(temp))
         return 0;
-    DeleteFileA(path);
-    if (!CreateDirectoryA(path, NULL))
-        return 0;
-    snprintf(harness_cache_dir, sizeof(harness_cache_dir), "%s", path);
+    for (unsigned tries = 0; tries < 4096; tries++) {
+        int len = snprintf(harness_cache_dir, sizeof(harness_cache_dir),
+                           "%sr128-harness-%lu-%u", temp,
+                           (unsigned long) GetCurrentProcessId(), serial++);
+
+        if (len < 0 || len >= (int) sizeof(harness_cache_dir))
+            break;
+        if (CreateDirectoryA(harness_cache_dir, NULL))
+            return 1;
+        if (GetLastError() != ERROR_ALREADY_EXISTS)
+            break;
+    }
+    harness_cache_dir[0] = '\0';
+    return 0;
 #else
     snprintf(harness_cache_dir, sizeof(harness_cache_dir),
              "/tmp/rage128-harness-XXXXXX");
@@ -460,8 +597,8 @@ harness_gpu_cache_begin(void)
         harness_cache_dir[0] = '\0';
         return 0;
     }
-#endif
     return 1;
+#endif
 }
 
 void
@@ -480,9 +617,10 @@ harness_gpu_cache_end(void)
     harness_cache_dir[0] = '\0';
 }
 
-/* Persisted-cache paths use an empty directory by default, keeping the
-   harness away from the user's real config. Loader probes temporarily
-   select their own private directory. */
+/* The empty directory is the harness's "no cache" setting: the GPU cache
+   path builder refuses it, so devices neither load nor save the on-disk
+   caches and stay away from the user's real config. Loader probes
+   temporarily select their own private directory. */
 void
 plat_get_global_config_dir(char *outbuf, size_t len)
 {
@@ -514,8 +652,8 @@ ui_sb_set_text(char *str)
     (void) str;
 }
 
-/* A controlled clock makes pacing windows independent of host timing.
-   Other vectors keep the monotonic host clock. */
+/* A controlled clock makes the emulation speed window independent of
+   host timing. Other vectors keep the monotonic host clock. */
 int      harness_ticks_override;
 uint32_t harness_ticks_ms;
 
@@ -591,12 +729,16 @@ timer_disable(pc_timer_t *timer)
     (void) timer;
 }
 
-/* ---- ROM/BIOS: no ROM file in the harness ---- */
+/* ---- ROM/BIOS: no ROM file in the harness. rom_init records the path
+   the device asked for, so a unit can check which image a board loads. ---- */
+const char *harness_rom_fn = NULL;
+
 int
 rom_init(rom_t *rom, const char *fn, uint32_t address, int size, int mask,
          int file_offset, uint32_t flags)
 {
-    (void) fn; (void) address; (void) size; (void) mask;
+    harness_rom_fn = fn;
+    (void) address; (void) size; (void) mask;
     (void) file_offset; (void) flags;
     memset(rom, 0, sizeof(*rom));
     return -1;
@@ -612,10 +754,24 @@ rom_present(const char *fn)
 /* ---- DDC / I2C: the real bus (src/device/i2c.c, i2c_gpio.c,
    src/mem/i2c_eeprom.c, src/video/vid_ddc.c) is linked, so the GPIO_MONID
    pad drive reaches an EDID EEPROM at 0x50 exactly as in the emulator.
-   Only vid_ddc.c's custom-EDID plumbing is stubbed: the built-in default
-   EDID is always used. ---- */
+   Only the custom EDID file reader is stubbed. With monitor_edid left at
+   0, as every unit but the EDID one leaves it, vid_ddc.c never calls the
+   reader and no file is opened. The EDID unit sets monitor_edid and a
+   path, and points harness_edid_file at the bytes the reader returns;
+   with harness_edid_file NULL the reader fails, as for a missing file,
+   and vid_ddc.c raises its error box, counted in harness_msgbox_count.
+   ---- */
 int  monitor_edid            = 0;
 char monitor_edid_path[1024] = { 0 };
+
+/* The emulator's "disable pixel and line doubling" setting, off as in a
+   default configuration, so the 320-wide doubled modes keep their
+   doubled renderer. */
+int disable_doubling = 0;
+
+const uint8_t *harness_edid_file     = NULL;
+size_t         harness_edid_file_len = 0;
+int            harness_msgbox_count  = 0;
 
 char *
 plat_get_string(int id)
@@ -627,22 +783,42 @@ plat_get_string(int id)
 size_t
 ddc_load_edid(char *path, uint8_t *buf, size_t size)
 {
-    (void) path; (void) buf; (void) size;
-    return 0;
+    (void) path;
+    if (!harness_edid_file)
+        return 0;
+    memcpy(buf, harness_edid_file, (harness_edid_file_len < size) ? harness_edid_file_len : size);
+    return harness_edid_file_len;
 }
 
 int
 ui_msgbox_header(int flags, char *header, char *message)
 {
     (void) flags; (void) header; (void) message;
+    harness_msgbox_count++;
     return 0;
 }
 
 /* ---- video core ---- */
+uint32_t video_timing_generation = 1;
+
 void
-video_inform_monitor(int type, const video_timings_t *ptr, int monitor_index)
+video_timing_update(video_timing_t *timing)
 {
-    (void) type; (void) ptr; (void) monitor_index;
+    timing->generation = video_timing_generation;
+}
+
+void
+video_inform_card(video_timing_t *timing, const video_timings_t *desc, int type, monitor_t *monitor)
+{
+    /* Records the board's timing table as the core does, so a row can
+       derive the per-access cycle counts from it. The counts stay zero
+       until a row sets them. */
+    if (timing) {
+        timing->desc       = desc;
+        timing->generation = video_timing_generation;
+    }
+    if (monitor)
+        monitor->mon_vid_type = type;
 }
 
 /* ---- SVGA core shell. Allocates what the device owns and wires the
@@ -669,8 +845,7 @@ svga_init(const device_t *info, svga_t *svga, void *priv, int memsize,
 {
     (void) info;
     svga->priv              = priv;
-    svga->monitor_index     = monitor_index_global;
-    svga->monitor           = &monitors[svga->monitor_index];
+    svga->monitor = video_monitor_pending;
     svga->vram              = calloc(memsize + 4096, 1);
     svga->vram_max          = memsize;
     svga->vram_display_mask = svga->vram_mask = memsize - 1;
@@ -713,6 +888,7 @@ svga_close(svga_t *svga)
 void
 svga_recalctimings(svga_t *svga)
 {
+    harness_svga_call(&harness_svga_recalc_calls);
     if (svga->recalctimings_ex)
         svga->recalctimings_ex(svga);
 
@@ -731,15 +907,15 @@ svga_recalctimings(svga_t *svga)
 }
 
 void
-video_force_resize_set_monitor(uint8_t res, int monitor_index)
+video_force_resize_set_monitor(uint8_t res, monitor_t *monitor)
 {
-    monitors[monitor_index].mon_force_resize = res;
+    monitor->mon_force_resize = res;
 }
 
 uint8_t
-video_force_resize_get_monitor(int monitor_index)
+video_force_resize_get_monitor(monitor_t *monitor)
 {
-    return monitors[monitor_index].mon_force_resize;
+    return monitor->mon_force_resize;
 }
 
 void
@@ -765,6 +941,7 @@ void
 svga_set_ramdac_type(svga_t *svga, int type)
 {
     (void) svga; (void) type;
+    harness_svga_call(&harness_svga_ramdac_calls);
 }
 
 /* Banked A0000 access: raw vram bytes only (no plane logic). */
@@ -904,4 +1081,196 @@ void
 svga_render_32bpp_highres(svga_t *svga)
 {
     (void) svga;
+}
+
+/* ---- Video input, TV stations, FM radio, sound in: the services the
+   All-In-Wonder 128's decoder, tuner and audio decoder models call
+   (vid_ati_rage128_aiw.c). There are no TV stations, so a tuner finds
+   nothing and its consumer receives nothing. A consumer left on the VM's
+   video input receives harness_vin_frame when a unit sets it, and no
+   picture while it is NULL. No audio flows; sound-in sources are only
+   counted. ---- */
+#include <86box/fm_radio.h>
+#include <86box/tv_station.h>
+#include <86box/vid_video_input.h>
+
+struct video_input_consumer_t {
+    video_input_source_t *src;
+};
+
+static int                  harness_vin_main; /* the VM's video input */
+int                         video_input_mode     = VIDEO_INPUT_PATTERN;
+int                         video_input_standard = VIDEO_INPUT_NTSC_M;
+const video_input_frame_t *harness_vin_frame    = NULL;
+int                         harness_vin_consumers = 0;
+int                         harness_sound_in_sources = 0;
+
+video_input_source_t *
+video_input_main_source(void)
+{
+    return (video_input_source_t *) &harness_vin_main;
+}
+
+bool
+video_input_source_has_signal(video_input_source_t *src)
+{
+    return src == video_input_main_source() && harness_vin_frame != NULL;
+}
+
+video_input_consumer_t *
+video_input_consumer_attach(video_input_notify_cb_t on_change, void *priv)
+{
+    video_input_consumer_t *c = calloc(1, sizeof(*c));
+
+    (void) on_change; (void) priv;
+    c->src = video_input_main_source();
+    harness_vin_consumers++;
+    return c;
+}
+
+void
+video_input_consumer_detach(video_input_consumer_t *consumer)
+{
+    if (!consumer)
+        return;
+    harness_vin_consumers--;
+    free(consumer);
+}
+
+void
+video_input_consumer_set_source(video_input_consumer_t *consumer, video_input_source_t *src)
+{
+    if (consumer)
+        consumer->src = src;
+}
+
+bool
+video_input_consumer_on_air(video_input_consumer_t *consumer)
+{
+    return consumer && consumer->src != NULL;
+}
+
+bool
+video_input_consumer_acquire_frame(video_input_consumer_t *consumer, bool odd,
+                                   video_input_frame_t *out)
+{
+    (void) odd;
+    if (out)
+        memset(out, 0, sizeof(*out));
+    if (!consumer || consumer->src != video_input_main_source() || !harness_vin_frame)
+        return false;
+    if (out)
+        *out = *harness_vin_frame;
+    return true;
+}
+
+uint64_t
+video_input_get_emu_time_us(void)
+{
+    return 0;
+}
+
+void
+video_input_audio_reader_reset(video_input_audio_reader_t *reader)
+{
+    if (reader)
+        memset(reader, 0, sizeof(*reader));
+}
+
+size_t
+video_input_audio_read(video_input_audio_reader_t *reader, int16_t *buf, size_t frames,
+                       uint32_t rate, int64_t lead_us)
+{
+    (void) reader; (void) buf; (void) frames; (void) rate; (void) lead_us;
+    return 0;
+}
+
+size_t
+video_input_consumer_audio_read(video_input_consumer_t *consumer, video_input_audio_reader_t *reader,
+                                int16_t *buf, size_t frames, uint32_t rate, int64_t lead_us)
+{
+    (void) consumer; (void) reader; (void) buf; (void) frames; (void) rate; (void) lead_us;
+    return 0;
+}
+
+void
+tv_station_lock(void)
+{
+}
+
+void
+tv_station_unlock(void)
+{
+}
+
+int
+tv_station_receivable(void)
+{
+    return 0;
+}
+
+uint32_t
+tv_station_picture_hz(int station)
+{
+    (void) station;
+    return 0;
+}
+
+struct video_input_source_t *
+tv_station_source(int station)
+{
+    (void) station;
+    return NULL;
+}
+
+fm_radio_receiver_t *
+fm_radio_receiver_create(void)
+{
+    return NULL;
+}
+
+void
+fm_radio_receiver_destroy(fm_radio_receiver_t *rx)
+{
+    (void) rx;
+}
+
+void
+fm_radio_receiver_tune(fm_radio_receiver_t *rx, uint32_t freq_hz)
+{
+    (void) rx; (void) freq_hz;
+}
+
+int
+fm_radio_receiver_signal(fm_radio_receiver_t *rx)
+{
+    (void) rx;
+    return 0;
+}
+
+int32_t
+fm_radio_receiver_offset(fm_radio_receiver_t *rx)
+{
+    (void) rx;
+    return 0;
+}
+
+void
+sound_in_add_source(void (*mix)(int16_t *buffer, int frames, int rate, void *priv), void *priv)
+{
+    (void) mix; (void) priv;
+    harness_sound_in_sources++;
+}
+
+void
+sound_in_remove_source(void (*mix)(int16_t *buffer, int frames, int rate, void *priv), void *priv)
+{
+    (void) mix; (void) priv;
+    harness_sound_in_sources--;
+}
+
+int64_t
+sound_in_line_lead_us(void)
+{
+    return 0;
 }

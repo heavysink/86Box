@@ -39,6 +39,7 @@
 #include <86box/snd_sb.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
+#include <86box/filters.h>
 
 #define PNP_ROM_CS4232       "roms/sound/crystal/CS4232.BIN"
 #define PNP_ROM_CS4236B      "roms/sound/crystal/PNPISA01.BIN"
@@ -127,6 +128,9 @@ typedef struct cs423x_t {
     void    *pnp_card;
     ad1848_t ad1848;
     sb_t    *sb;
+    void    *src_snd;
+    void    *line_mon; /* the mixers playing the line in */
+    void    *src_music;
     void    *gameport;
     void    *i2c;
     void    *eeprom;
@@ -404,23 +408,21 @@ cs423x_write(uint16_t addr, uint8_t val, void *priv)
             break;
 
         case 6: /* RAM Access End */
-            /* TriGem Delhi-III BIOS writes undocumented value 0x40 instead of 0x00. */
-            /* Intel Atlantis, Holly, Monaco, Morrison and Thor BIOSes use several undocumented values */
-            /* 0x25, 0x60, 0x69, 0x86, 0xE2, 0xFE and 0xFF were observed on these BIOSes */
-            /* CS4232 likely accepts any written value to end RAM writes */
-            if ((val == 0x00) || (val == 0x40) || (dev->type == CRYSTAL_CS4232)) {
-                cs423x_log("CS423x: RAM end\n");
-                dev->ram_dl = CRYSTAL_RAM_CMD;
-                /* CS4232 resource data at 0x2090/2091 is written backwards */
-                if (dev->type == CRYSTAL_CS4232) {
-                    dev->ram_data[0x2090] = 0x00;
-                    dev->ram_data[0x2091] = 0x48;
-                }
-
-                /* Update PnP state and resource data. */
-                dev->pnp_size = (dev->type >= CRYSTAL_CS4236) ? 384 : 256; /* we don't know the length */
-                cs423x_pnp_enable(dev, 1, 0);
+            /* Any value written ends RAM access. BIOSes write all sorts of values here:
+               TriGem Delhi-III writes 0x40; Intel Atlantis, Holly, Monaco, Morrison and
+               Thor write 0x25, 0x60, 0x69, 0x86, 0xE2, 0xFE and 0xFF; Dell OptiPlex GXa,
+               E1 and GX1 write the high byte of the burst's start address (0x41, 0x40). */
+            cs423x_log("CS423x: RAM end\n");
+            dev->ram_dl = CRYSTAL_RAM_CMD;
+            /* CS4232 resource data at 0x2090/2091 is written backwards */
+            if (dev->type == CRYSTAL_CS4232) {
+                dev->ram_data[0x2090] = 0x00;
+                dev->ram_data[0x2091] = 0x48;
             }
+
+            /* Update PnP state and resource data. */
+            dev->pnp_size = (dev->type >= CRYSTAL_CS4236) ? 384 : 256; /* we don't know the length */
+            cs423x_pnp_enable(dev, 1, 0);
             break;
 
         case 7: /* Global Status (CS4236+) */
@@ -666,12 +668,12 @@ cs423x_record_aa_step(ad1848_t *ad1848, int ch, double x)
 }
 
 static void
-cs423x_put_buffer(int16_t *buffer, int len, void *priv)
+cs423x_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
 {
     cs423x_t *cs423x = (cs423x_t *) priv;
 
     /* divisor is rate capture device opened at*/
-    const int cap_rate = al_capture_get_rate();
+    const int cap_rate = sound_backend_input_get_rate();
     const int denom    = (cap_rate > 0) ? cap_rate : SOUND_FREQ;
     int rate = 0;
     if (cs423x->ad1848.regs[9] & 0x02)
@@ -720,7 +722,16 @@ cs423x_put_buffer(int16_t *buffer, int len, void *priv)
     gain_l = cs423x->ad1848.regs[0] & 0x0f;
     gain_r = cs423x->ad1848.regs[1] & 0x0f;
 
-    if (cs423x->type >= CRYSTAL_CS4236B) {
+    if (!(cs423x->regs[7] & 0x80)) {
+        /* SBPro context: the chip shadows the SBPro mixer's input select (0Ch) into the codec */
+        const sb_ct1345_mixer_t *mixer = &cs423x->sb->mixer_sbpro;
+
+        sel_l_mic   = (mixer->input_selector == INPUT_MIC) ? 1 : 0;
+        sel_l_linel = (mixer->input_selector & INPUT_LINE_L) ? 1 : 0;
+
+        sel_r_mic   = sel_l_mic;
+        sel_r_liner = (mixer->input_selector & INPUT_LINE_R) ? 1 : 0;
+    } else if (cs423x->type >= CRYSTAL_CS4236B) {
         sel_l_mic   = (((cs423x->ad1848.xregs[2] & 0x80) == 0x80) ? 0 : 1);
         sel_l_linel = (((cs423x->ad1848.regs[2] & 0x40) == 0x40) ? 0 : 1);
 
@@ -728,18 +739,18 @@ cs423x_put_buffer(int16_t *buffer, int len, void *priv)
         sel_r_liner = (((cs423x->ad1848.regs[3] & 0x40) == 0x40) ? 0 : 1);
     } else {
         sel_l_mic   = (((cs423x->ad1848.regs[0] & 0xc0) == 0x80) ? 1 : 0);
-        sel_l_linel = (((cs423x->ad1848.regs[0] & 0xc0) == 0x40) ? 1 : 0);
+        sel_l_linel = (((cs423x->ad1848.regs[0] & 0xc0) == 0x00) ? 1 : 0);
 
         sel_r_mic   = (((cs423x->ad1848.regs[1] & 0xc0) == 0x80) ? 1 : 0);
-        sel_r_liner = (((cs423x->ad1848.regs[1] & 0xc0) == 0x40) ? 1 : 0);
+        sel_r_liner = (((cs423x->ad1848.regs[1] & 0xc0) == 0x00) ? 1 : 0);
     }
 
     for (c = 0; c < len * 2; c += 2) {
-        const int32_t cap_l = (int32_t) buffer[c];
-        const int32_t cap_r = (int32_t) buffer[c + 1];
+        const int32_t cap_l = (int32_t) line[c];
+        const int32_t cap_r = (int32_t) line[c + 1];
 
-        /* mic is the mono sum of line-in. truncating division for dc symmetry */
-        const int32_t mic = (cap_l + cap_r) / 2;
+        /* mic is the host's input, mixed to mono. truncating division for dc symmetry */
+        const int32_t mic = ((int32_t) host[c] + (int32_t) host[c + 1]) / 2;
 
         int32_t mix_l = (mic * sel_l_mic) + (cap_l * sel_l_linel);
         int32_t mix_r = (mic * sel_r_mic) + (cap_r * sel_r_liner);
@@ -808,12 +819,27 @@ cs423x_get_buffer(int32_t *buffer, uint16_t len, void *priv)
     /* Don't output anything if the analog section or DAC is powered down. */
     if (!(dev->regs[2] & 0xb4) && !(dev->indirect_regs[9] & 0x04)) {
         for (uint16_t c = 0; c < len * 2; c += 2) {
-            buffer[c] += dev->ad1848.buffer[c] / 2;
-            buffer[c + 1] += dev->ad1848.buffer[c + 1] / 2;
+            buffer[c] += (int32_t) (low_fir_ad1848(0, (double) dev->ad1848.buffer[c])) / 2;
+            buffer[c + 1] += (int32_t) (low_fir_ad1848(1, (double) dev->ad1848.buffer[c + 1])) / 2;
         }
     }
 
     dev->ad1848.pos = 0;
+}
+
+/* Line In into the output mix, following the mixer CD audio follows: the
+   codec's line input (I18/I19; CD audio has AUX2, the synth AUX1) in the
+   WSS context, the SB Pro mixer's line volume (2Eh) and master in the SB
+   context. */
+static void
+cs423x_line_gain(void *priv, double *l, double *r)
+{
+    const cs423x_t *dev = (const cs423x_t *) priv;
+
+    if (dev->regs[7] & 0x80)
+        ad1848_line_gain((void *) &dev->ad1848, l, r);
+    else
+        sb_line_gain_sbpro(dev->sb, l, r);
 }
 
 static void
@@ -1239,15 +1265,33 @@ cs423x_init(const device_t *info)
 
     /* Initialize SBPro codec. The WSS codec is initialized later by cs423x_reset */
     dev->sb = device_add_inst(&sb_pro_compat_device, 1);
+    /* MPU-401 transmit FIFO: 64 bytes on the CS4232, 16 on the later parts. */
+    dev->sb->mpu->tx_limit = (dev->type == CRYSTAL_CS4232) ? 64 : 16;
+    dev->sb->crystal_dac   = 1;  /* SBPro audio plays through the codec's DAC */
     sound_set_cd_audio_filter(sbpro_filter_cd_audio, dev->sb); /* CD audio filter for the default context */
-    music_add_handler(sb_get_music_buffer_sbpro, dev->sb); /* Init the SBPro OPL3 since sb_pro_compat_init does not */
+    /* Init the SBPro OPL3 since sb_pro_compat_init does not */
+    dev->sb->src_music = sound_source_add_stream(I_MUSIC, sb_get_music_buffer_sbpro, dev->sb);
+    if (dev->sb->opl.set_clock != NULL)
+        dev->sb->opl.set_clock(dev->sb->opl.priv, sound_source_get_pos_ptr(dev->sb->src_music));
 
     /* Initialize RAM, registers and WSS codec. */
     cs423x_reset(dev);
-    sound_add_handler(cs423x_get_buffer, dev);
-    music_add_handler(cs423x_get_music_buffer, dev);
-    sound_in_add_handler(cs423x_put_buffer, dev);
+    dev->src_snd      = sound_source_add_stream(I_NORMAL, cs423x_get_buffer, dev);
+    sound_source_set_label(dev->src_snd, "WSS");
+    dev->ad1848.clock = sound_source_get_pos_ptr(dev->src_snd);
+    ad1848_set_source(&dev->ad1848, dev->src_snd);
+    dev->src_music    = sound_source_add_stream(I_MUSIC, cs423x_get_music_buffer, dev);
+    /* The codec's ADC records for both contexts: cs423x_put_buffer fills the
+       SBPro record buffer too, so the SBPro device must not fill it as well. */
+    sound_in_remove_split_handler(sb_put_buffer_sbpro, dev->sb);
+    sound_in_add_split_handler(cs423x_put_buffer, dev);
     sound_in_start_input();
+
+    /* One monitor for both contexts, in place of the SB Pro's own. */
+    dev->ad1848.line_reg = AD1848_LINE_IN;
+    sound_line_monitor_remove(dev->sb->line_mon);
+    dev->sb->line_mon = NULL;
+    dev->line_mon     = sound_line_monitor_add(cs423x_line_gain, dev);
 
     /* Add Control/RAM backdoor handlers for CS4235. */
     dev->ad1848.cram_priv  = dev;
@@ -1266,10 +1310,15 @@ cs423x_init(const device_t *info)
         if (c & 0x08)
             attenuation += 12.0;
 
-        attenuation = pow(10, attenuation / 10);
+        /* dB of amplitude, kept as a fraction: truncated, 0 to 3 dB would all give 1 */
+        attenuation = pow(10, attenuation / 20);
 
-        cs423x_input_gain_vols_4bits[c] = (int) (attenuation);
+        cs423x_input_gain_vols_4bits[c] = attenuation;
     }
+
+    /* CS423x SBPro codec has a nondefeatable lowpass filter */
+    dev->sb->mixer_quirks = QUIRK_FILTERND;
+    dev->sb->mixer_sbpro.output_filter = dev->sb->mixer_sbpro.input_filter = 1;
 
     return dev;
 }
@@ -1288,6 +1337,10 @@ cs423x_close(void *priv)
     }
 
     i2c_gpio_close(dev->i2c);
+
+    sound_source_remove(dev->src_snd);
+    sound_source_remove(dev->src_music);
+    sound_line_monitor_remove(dev->line_mon);
 
     free(dev);
 }

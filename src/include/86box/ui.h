@@ -17,6 +17,8 @@
 #ifndef EMU_UI_H
 #define EMU_UI_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,6 +32,8 @@ extern "C" {
 #define MBX_QMARK       0x10
 #define MBX_WARNING     0x20
 #define MBX_FATAL       0x40
+
+struct monitor_t;
 
 extern int ui_msgbox(int flags, char *message);
 extern int ui_msgbox_header(int flags, char *header, char *message);
@@ -51,22 +55,31 @@ extern void ui_progress_wait(const char *message, int total,
 
 /* Status Bar functions. */
 #define SB_ICON_WIDTH 24
-#define SB_CASSETTE   0x00
-#define SB_CARTRIDGE  0x10
-#define SB_FLOPPY     0x20
-#define SB_CDROM      0x30
-#define SB_RDISK      0x40
-#define SB_MO         0x50
-#define SB_TAPE       0x60
-#define SB_HDD        0x70
-#define SB_NETWORK    0x80
-#define SB_SOUND      0x90
-#define SB_TEXT       0xA0
+#define SB_INDEX_MASK 0xff
+#define SB_CASSETTE   0x000
+#define SB_CARTRIDGE  0x100
+#define SB_FLOPPY     0x200
+#define SB_CDROM      0x300
+#define SB_RDISK      0x400
+#define SB_MO         0x500
+#define SB_TAPE       0x600
+#define SB_HDD        0x700
+#define SB_NETWORK    0x800
+#define SB_SOUND      0x900
+#define SB_TEXT       0xA00
+#define SB_MD         0xB00
 
 extern void  ui_emu_status(int speed_percent);
+
+/* ui_notify() events; posted from any thread, handled on the UI thread. */
+#define UI_NOTIFY_RUN_STATE  1 /* see runctl.h */
+#define UI_NOTIFY_SPEED      2 /* runctl_speed() has a new value */
+#define UI_NOTIFY_INDICATORS 3 /* an indicator's empty or write protect state changed; see indicator.h */
+#define UI_NOTIFY_MEDIA      4 /* a removable drive changed; see media.h */
+extern void  ui_notify(int what);
 extern void  ui_hard_reset_completed(void);
-extern void  ui_init_monitor(int monitor_index);
-extern void  ui_deinit_monitor(int monitor_index);
+extern void  ui_init_monitor(struct monitor_t *monitor);
+extern void  ui_deinit_monitor(struct monitor_t *monitor);
 extern void  ui_sb_set_ready(int ready);
 extern void  ui_sb_update_panes(void);
 extern void  ui_sb_update_text(void);

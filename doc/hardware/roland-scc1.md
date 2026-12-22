@@ -4,6 +4,8 @@ Select **Roland SCC-1** as the MIDI output device on an ISA machine. This
 uses the ROM-backed Nuked-SC55 CM-300/SCC-1 core, independently of the
 Sound Canvas CLAP backend. It also supports a complete SCC-1A ROM set.
 
+Switch to or from SCC-1 in Sound settings. Applying this change requires a
+hardware reset, so the live MIDI menu disables those switches.
 Selecting SCC-1 checks and locks **Standalone MPU-401**. Configure that
 interface for one of `330h`, `332h`, `334h`, or `336h`, and IRQ 2, 3, 4, 5,
 6, or 7. Defaults are `330h` and IRQ 2. The existing intelligent MPU-401
@@ -93,7 +95,7 @@ ctest --test-dir build -R '^SCC1\.' --output-on-failure
 ```
 
 Tests use synthetic H8 firmware without copyrighted ROMs. They cover ROM
-size and identity rejection, PCM ROM wiring, both audio formats, audio
+size and identity rejection, PCM ROM wiring, 16-bit stereo output, audio
 cadence, raw MIDI, UART overflow, core-fault containment, ISA eligibility,
 mandatory independent MPU selection, all 24 jumper combinations,
 intelligent-mode version queries, UART note delivery and invalid jumper
@@ -138,7 +140,7 @@ These six guest configurations cover every supported port and IRQ, not all
 Each CHKSCC run reported the configured IRQ and `MPU check OK!`.
 At 330h/IRQ2, CHKSCC's demo and MPUPLAY's `DEMO1.MID` produced nonconstant
 PCM audio and stopped with Escape. CHKSCC's GS reset and MT-32 simulation
-send screens also completed. Demo songs were sampled, not played to the end.
+send screens also completed. That initial run sampled the demos.
 
 MPUPLAY completed `GS_RESET.MID` and `MT32EMUL.MID` using explicit jumper
 arguments, for example:
@@ -168,6 +170,27 @@ preserves the guest's PIC writes rather than overriding this utility behavior.
 Selecting SCC-1 also normalized `mpu401_standalone = 0` to `1` in the running
 guest configuration. No ROMs, DOS images, utility executables or MIDI demo
 files are included in the repository.
+
+### Full-song playback on upstream 0a8c8fea6
+
+On 2026-12-22 the Linux build passed 14 SCC-1 tests with SCC-1A firmware,
+including host MIDI commands and real-ROM output. The MIDI handler and
+two related MPU regression tests also passed. The device tests deliver
+MPU bytes synchronously. The DOS runs use the emulator's timed transmitter.
+
+MPUPLAY ran each of the six supplied demos separately to completion on an
+AMI 486 CS4031 under MS-DOS 6.22 at 330h/IRQ2. A test build recorded MPU
+transmit calls and 64 kHz stereo samples before host mixing. Each song's
+note-on count matched its MIDI file (9,952 total). All six captures returned
+to silence and none clipped. MPUPLAY returned a nonzero DOS errorlevel
+after each song without printing an error, so the exit status alone does
+not establish successful playback.
+
+Five demos had audio spans within six seconds of their MIDI note spans.
+DEMO2.MID (B.Y.T.) produced about 164 seconds of audio for an 81-second
+file. The file places its first tempo event (about 230 BPM) after two
+SysEx messages. The MPU stayed at its default 100 BPM until a late tempo
+change. This timing discrepancy remains unresolved.
 
 Original SCC-1 firmware remains unverified because R15199774 is absent
 from the supplied archives. Captured PCM was measured, not auditioned;

@@ -21,8 +21,6 @@ extern "C" {
 #include <86box/midi.h>
 #include <86box/rom.h>
 #include <86box/sound.h>
-
-void al_set_midi(int freq, int buf_size);
 }
 
 static constexpr int SCC1_RATE = 64000;
@@ -43,8 +41,7 @@ static const struct {
 struct scc1_t {
     RomsetInfo roms;
     Emulator emu;
-    float buffer_float[SCC1_FRAMES * 2]{};
-    int16_t buffer_int[SCC1_FRAMES * 2]{};
+    int16_t buffer[SCC1_FRAMES * 2]{};
     int frames = 0;
     uint64_t samples = 0;
     bool failed = false;
@@ -106,20 +103,12 @@ scc1_sample(void *priv, const AudioFrame<int32_t> &sample)
     auto *dev = static_cast<scc1_t *>(priv);
     ++dev->samples;
     const int offset = dev->frames * 2;
-    if (sound_is_float) {
-        AudioFrame<float> out;
-        Normalize(sample, out);
-        dev->buffer_float[offset] = out.left;
-        dev->buffer_float[offset + 1] = out.right;
-    } else {
-        AudioFrame<int16_t> out;
-        Normalize(sample, out);
-        dev->buffer_int[offset] = out.left;
-        dev->buffer_int[offset + 1] = out.right;
-    }
+    AudioFrame<int16_t> out;
+    Normalize(sample, out);
+    dev->buffer[offset] = out.left;
+    dev->buffer[offset + 1] = out.right;
     if (++dev->frames == SCC1_FRAMES) {
-        givealbuffer_midi(sound_is_float ? static_cast<void *>(dev->buffer_float)
-                                       : static_cast<void *>(dev->buffer_int), SCC1_FRAMES * 2);
+        givealbuffer_midi(dev->buffer, SCC1_FRAMES * 2);
         dev->frames = 0;
     }
 }
@@ -156,6 +145,20 @@ scc1_write(uint8_t byte)
     return 1;
 }
 
+// Host MIDI commands bypass the guest byte stream.
+static void
+scc1_send_bytes(uint8_t *data, unsigned int length)
+{
+    for (unsigned int i = 0; i < length; ++i)
+        scc1_write(data[i]);
+}
+
+static void
+scc1_msg(uint8_t *msg)
+{
+    scc1_send_bytes(msg, MIDI_evt_len[msg[0]]);
+}
+
 static void *
 scc1_start(std::unique_ptr<scc1_t> dev)
 {
@@ -169,7 +172,9 @@ scc1_start(std::unique_ptr<scc1_t> dev)
         return nullptr;
     dev->emu.Reset();
     dev->emu.SetSampleCallback(scc1_sample, dev.get());
-    al_set_midi(SCC1_RATE, SCC1_FRAMES * 2 * (sound_is_float ? sizeof(float) : sizeof(int16_t)));
+    al_set_midi(SCC1_RATE, SCC1_FRAMES * 2);
+    midi->play_msg = scc1_msg;
+    midi->play_sysex = scc1_send_bytes;
     midi->write = scc1_write;
     midi->poll = scc1_poll;
     scc1 = dev.release();
