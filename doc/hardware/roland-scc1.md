@@ -173,7 +173,7 @@ files are included in the repository.
 
 ### Full-song playback on upstream 0a8c8fea6
 
-On 2026-12-22 the Linux build passed 14 SCC-1 tests with SCC-1A firmware,
+On 2026-12-22 the Linux build passed 15 SCC-1 tests with SCC-1A firmware,
 including host MIDI commands and real-ROM output. The MIDI handler and
 two related MPU regression tests also passed. The device tests deliver
 MPU bytes synchronously. The DOS runs use the emulator's timed transmitter.
@@ -186,11 +186,18 @@ to silence and none clipped. MPUPLAY returned a nonzero DOS errorlevel
 after each song without printing an error, so the exit status alone does
 not establish successful playback.
 
-Five demos had audio spans within six seconds of their MIDI note spans.
-DEMO2.MID (B.Y.T.) produced about 164 seconds of audio for an 81-second
-file. The file places its first tempo event (about 230 BPM) after two
-SysEx messages. The MPU stayed at its default 100 BPM until a late tempo
-change. This timing discrepancy remains unresolved.
+DEMO2.MID (B.Y.T.) originally played at 100 BPM because the MPU interpreted
+the opening conductor SysEx payload as timing data and lost the initial
+tempo command. The conductor now consumes each DFh payload through EOX
+before reading the next timing byte. At 120 ticks per quarter the SCC-1
+allows up to 240 BPM so MPUPLAY's 230 BPM command is not capped at 208.
+This limit is a compatibility choice, unverified on physical hardware.
+
+The corrected run matched all 1,925 DEMO2 note-on pitches in order. The
+first-to-last note-on interval fell from 151.46 to 66.36 seconds, compared
+with 66.316 seconds computed from the MIDI tempo map. The complete MIDI
+file lasts 81.28 seconds including the introduction and final sustain.
+All six demos matched their note-on pitch sequences.
 
 Original SCC-1 firmware remains unverified because R15199774 is absent
 from the supplied archives. Captured PCM was measured, not auditioned;

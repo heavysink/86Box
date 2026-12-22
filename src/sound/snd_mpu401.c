@@ -102,7 +102,9 @@ MPU401_ReCalcClock(mpu_t *mpu)
         maxtempo = 240;
         mintempo = 16;
     } else if (mpu->clock.timebase < 168) {
-        maxtempo = 208;
+        /* Roland's SCC-1 utility disk uses 230 BPM at 120 ticks per quarter.
+           Retain the 240 BPM range at that timebase on the SCC-1. */
+        maxtempo = (mpu->is_scc1 && mpu->clock.timebase == 120) ? 240 : 208;
         mintempo = 8;
     } else {
         maxtempo = 179;
@@ -932,7 +934,9 @@ MPU401_WriteData(mpu_t *mpu, uint8_t val)
         return;
     }
 
-    if (mpu->state.wsm && !mpu->state.track_req && !mpu->state.cond_req) { /* Send system message */
+    /* A conductor DFh request carries the system message before the next
+       timing byte. Keep cond_req set so parsing resumes after EOX. */
+    if (mpu->state.wsm && !mpu->state.track_req) {
         if (mpu->state.wsd_start) {
             mpu->state.wsd_start = 0;
             mpu->state.data_pos  = 0;
@@ -1853,7 +1857,8 @@ mpu401_standalone_init(const device_t *info)
         irq  = device_get_config_int("irq");
     }
 
-    if (info == &scc1_mpu401_device) {
+    mpu->is_scc1 = (info == &scc1_mpu401_device);
+    if (mpu->is_scc1) {
         if (base < 0x330 || base > 0x336 || (base & 1))
             base = 0x330;
         if (irq < 2 || irq > 7)

@@ -282,6 +282,44 @@ TEST_F(SCC1, EveryJumperCombinationSupportsIntelligentAndUARTCommands)
     }
 }
 
+TEST_F(SCC1, ConductorAcceptsConsecutiveSysExBeforeTempo)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    auto *mpu = static_cast<mpu_t *>(scc1_mpu401_device.init(&scc1_mpu401_device));
+    ASSERT_NE(mpu, nullptr);
+    auto &mcu = scc1->emu.GetMCU();
+    const auto start = mcu.uart_write_ptr;
+    const auto data = [](uint8_t byte) { io_write(installed_base, byte, io_priv); };
+    for (auto command : {0xc5, 0x8f, 0xb8, 0x0a}) {
+        io_write(installed_base + 1, command, io_priv);
+        EXPECT_EQ(io_read(installed_base, io_priv), MSG_MPU_ACK);
+    }
+    mpu->mpu401_event_callback.callback(mpu);
+    EXPECT_EQ(io_read(installed_base, io_priv), MSG_MPU_COMMAND_REQ);
+    const auto conductor = [&](uint8_t command) {
+        data(0);
+        data(command);
+        if (command == 0xe0)
+            data(230);
+        auto &timer = mpu->mpu401_eoi_callback;
+        EXPECT_TRUE(timer_is_enabled(&timer));
+        timer_disable(&timer);
+        timer.callback(mpu);
+        EXPECT_EQ(io_read(installed_base, io_priv), MSG_MPU_COMMAND_REQ);
+    };
+    const uint8_t messages[] = {0xf0, 0x7d, 1, 0xf7, 0xf0, 0x7d, 2, 0xf7};
+    for (auto byte : messages) {
+        if (byte == 0xf0)
+            conductor(0xdf);
+        data(byte);
+    }
+    conductor(0xe0);
+    EXPECT_EQ(mcu.uart_write_ptr, start + sizeof(messages));
+    EXPECT_EQ(memcmp(mcu.uart_buffer + start, messages, sizeof(messages)), 0);
+    EXPECT_EQ(mpu->clock.freq, 120 * 230);
+    scc1_mpu401_device.close(mpu);
+}
+
 TEST_F(SCC1, InvalidJumpersFallBackToFactoryDefaults)
 {
     for (int base : {0, 0x331, 0x338, 0x220}) {

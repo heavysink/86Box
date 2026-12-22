@@ -78,6 +78,7 @@ typedef struct mpu_t {
     int      queue_used;
     uint8_t  rx_data;
     uint8_t  is_mca;
+    uint8_t  is_scc1;
     uint8_t  status;
     uint8_t  queue[MPU401_QUEUE];
     uint8_t  pos_regs[8];
