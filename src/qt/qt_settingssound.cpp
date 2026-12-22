@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <QSignalBlocker>
 
 extern "C" {
 #include <86box/86box.h>
@@ -66,7 +67,7 @@ SettingsSound::SettingsSound(QWidget *parent)
 
     midiOutCurrent = midi_output_device_current;
     midiInCurrent  = midi_input_device_current;
-    mpu401Enabled  = mpu401_standalone_enable;
+    mpu401Enabled  = mpu401_standalone_enable && !config_get_int("Sound", "mpu401_standalone_forced", 0);
 
     scMidiOut              = new SettingsCompleter(ui->comboBoxMidiOut, nullptr);
     scMidiIn               = new SettingsCompleter(ui->comboBoxMidiIn, nullptr);
@@ -292,7 +293,10 @@ SettingsSound::save(int soft)
     cms_legacy = ui->comboBoxCMS->currentData().toInt();
 
     mpu401_standalone_enable = ui->checkBoxMPU401->isChecked() ? 1 : 0;
-
+    if (midi_out_device_getdevice(midi_output_device_current) == &scc1_device && !mpu401Enabled)
+        config_set_int("Sound", "mpu401_standalone_forced", 1);
+    else
+        config_delete_var("Sound", "mpu401_standalone_forced");
 }
 
 static bool
@@ -424,12 +428,10 @@ SettingsSound::onCurrentMachineChanged(const int machineId)
     ui->comboBoxMidiIn->setCurrentIndex(selectedRow);
 
     // Standalone MPU401
-    ui->checkBoxMPU401->setChecked(mpu401Enabled > 0 && allowMpu401(ui));
     updateMpu401Enabled();
 
     updateSoundInputEnabled();
 
-    mpu401Enabled = ui->checkBoxMPU401->isChecked();
     midiInCurrent       = ui->comboBoxMidiIn->currentData().toInt();
     midiOutCurrent      = ui->comboBoxMidiOut->currentData().toInt();
     soundCardCurrent[0] = ui->comboBoxSoundCard1->currentData().toInt();
@@ -580,8 +582,9 @@ SettingsSound::updateMpu401Enabled()
 {
     const bool required = midi_out_device_getdevice(ui->comboBoxMidiOut->currentData().toInt()) == &scc1_device;
     const bool allowed = allowMpu401(ui) && (machine_has_bus(machineId, MACHINE_BUS_ISA) || machine_has_bus(machineId, MACHINE_BUS_MCA) || machine_has_bus(machineId, MACHINE_PC98));
-    if (required)
-        ui->checkBoxMPU401->setChecked(true);
+    // Only a user toggle changes the preference restored after leaving SCC-1.
+    const QSignalBlocker blocker(ui->checkBoxMPU401);
+    ui->checkBoxMPU401->setChecked(required || (allowed && mpu401Enabled));
     ui->checkBoxMPU401->setEnabled(allowed && !required);
     ui->pushButtonConfigureMPU401->setEnabled(allowed && ui->checkBoxMPU401->isChecked());
 }

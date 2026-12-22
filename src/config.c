@@ -1370,8 +1370,15 @@ load_sound(void)
 
     mpu401_standalone_enable = !!ini_section_get_int(cat, "mpu401_standalone", 0);
     if (midi_out_device_getdevice(midi_output_device_current) == &scc1_device &&
-        machine_has_bus(machine, MACHINE_BUS_ISA))
+        machine_has_bus(machine, MACHINE_BUS_ISA)) {
+        if (!mpu401_standalone_enable)
+            ini_section_set_int(cat, "mpu401_standalone_forced", 1);
         mpu401_standalone_enable = 1;
+    } else if (ini_section_get_int(cat, "mpu401_standalone_forced", 0)) {
+        /* The MIDI device may have been changed outside Sound settings. */
+        mpu401_standalone_enable = 0;
+        ini_section_delete_var(cat, "mpu401_standalone_forced");
+    }
 
     /* Backwards compatibility for standalone SSI-2001, CMS and GUS from v3.11 and older. */
     const char *legacy_cards[][2] = {

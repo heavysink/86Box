@@ -9,4 +9,6 @@ require C++23; the rest of 86Box retains its existing language standard.
 config.h.in pins upstream version metadata instead of using 86Box's version.
 mcu.cpp and decoder2/dispatch.cpp throw std::runtime_error instead of exiting
 the host process on an unsupported MCU operation. The adapter catches these
-errors and stops the synthesizer. All other backend files are unchanged.
+errors and stops the synthesizer. mcu.cpp also updates the transmit interrupt
+on serial control writes so an SCC-1A GS query cannot stall the firmware.
+All other backend files are unchanged.

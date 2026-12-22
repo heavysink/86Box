@@ -55,6 +55,7 @@ struct scc1_t {
     bool restore_status = false;
     uint8_t host_bytes[uart_buffer_size - 1]{};
     unsigned int host_len = 0;
+    bool overflow_logged = false;
     bool failed = false;
 };
 
@@ -128,6 +129,26 @@ scc1_uart_space()
 }
 
 static void
+scc1_overflow(const char *queue)
+{
+    if (!scc1->overflow_logged) {
+        always_log("SCC-1: %s overflow, dropping new MIDI data. Further overflows will be suppressed.\n", queue);
+        scc1->overflow_logged = true;
+    }
+}
+
+static void
+scc1_error(const char *reason)
+{
+    char title[] = "Roland SCC-1";
+    char message[512];
+    snprintf(message, sizeof(message), "The SCC-1 synthesizer stopped. Use Tools > Sound > MIDI output device > "
+             "Restart device to try again.\n\n%s", reason);
+    always_log("SCC-1: synthesizer stopped: %s\n", reason);
+    ui_msgbox_header(MBX_ERROR, title, message);
+}
+
+static void
 scc1_flush_host()
 {
     if (!scc1->host_len || scc1->remaining || scc1->status == 0xf0 || scc1->host_len > scc1_uart_space())
@@ -152,8 +173,8 @@ scc1_render_until(uint64_t end)
         }
         scc1_flush_host();
     } catch (const std::exception &error) {
-        pclog("SCC-1: synthesizer stopped: %s\n", error.what());
         scc1->failed = true;
+        scc1_error(error.what());
     }
 }
 
@@ -182,8 +203,12 @@ scc1_write(uint8_t byte)
 {
     scc1_sync();
     const bool restore = scc1->restore_status && byte < 0x80;
-    if (scc1->failed || scc1_uart_space() < (restore ? 2u : 1u))
+    if (scc1->failed)
         return 1;
+    if (scc1_uart_space() < (restore ? 2u : 1u)) {
+        scc1_overflow("UART");
+        return 1;
+    }
     if (restore)
         scc1->emu.PostMIDI(scc1->status);
     scc1->emu.PostMIDI(byte);
@@ -210,8 +235,12 @@ static void
 scc1_send_bytes(uint8_t *data, unsigned int length)
 {
     scc1_sync();
-    if (scc1->failed || length > sizeof(scc1->host_bytes) - scc1->host_len)
+    if (scc1->failed)
         return;
+    if (length > sizeof(scc1->host_bytes) - scc1->host_len) {
+        scc1_overflow("host command queue");
+        return;
+    }
     memcpy(scc1->host_bytes + scc1->host_len, data, length);
     scc1->host_len += length;
     scc1_flush_host();
@@ -232,13 +261,15 @@ scc1_start(std::unique_ptr<scc1_t> dev)
     /* LoadRomset unscrambles the physical PCM ROM address/data wiring. */
     if (!LoadRomset(dev->roms, nullptr) || !dev->emu.Init({}) ||
         !dev->emu.LoadRoms(Romset::CM300, dev->roms))
-        return nullptr;
+        throw std::runtime_error("Could not initialize the SCC-1 ROMs.");
+    /* LoadRom copies the bytes. Replace the vectors to free their capacity too. */
+    dev->roms = RomsetInfo();
+    dev->emu.Reset();
+    dev->emu.SetSampleCallback(scc1_sample, dev.get());
 
     auto *midi = static_cast<midi_device_t *>(calloc(1, sizeof(midi_device_t)));
     if (!midi)
-        return nullptr;
-    dev->emu.Reset();
-    dev->emu.SetSampleCallback(scc1_sample, dev.get());
+        throw std::bad_alloc();
     dev->poll_time = timer_get_now_u64();
     al_set_midi(SCC1_RATE, SCC1_FRAMES * 2);
     midi->play_msg = scc1_msg;
@@ -267,7 +298,7 @@ scc1_init(const device_t *)
         }
         return scc1_start(std::move(dev));
     } catch (const std::exception &error) {
-        pclog("SCC-1: initialization failed: %s\n", error.what());
+        scc1_error(error.what());
         return nullptr;
     }
 }

@@ -6,8 +6,12 @@ Sound Canvas CLAP backend. It also supports a complete SCC-1A ROM set.
 
 Switch to or from SCC-1 in Sound settings. Applying this change requires a
 hardware reset, so the live MIDI menu disables those switches.
-Selecting SCC-1 checks and locks **Standalone MPU-401**. Configure that
-interface for one of `330h`, `332h`, `334h`, or `336h`, and IRQ 2, 3, 4, 5,
+Selecting SCC-1 checks and locks **Standalone MPU-401**. Switching to another
+MIDI output restores the previous checkbox setting, even after reopening
+the VM. Older configurations with the MPU already enabled are treated as
+an explicit choice to keep it enabled.
+
+Configure the interface for one of `330h`, `332h`, `334h`, or `336h`, and IRQ 2, 3, 4, 5,
 6, or 7. Defaults are `330h` and IRQ 2. The existing intelligent MPU-401
 implementation also provides UART mode. IRQ 2 is routed to IRQ 9 on AT
 machines by the existing PIC implementation. Avoid assigning another
@@ -94,14 +98,22 @@ the end of a SysEx transfer. If the guest resumes with running status, the
 adapter restores the channel status before the next data byte. Realtime
 bytes can pass through at any point. If a guest leaves a message unfinished,
 host commands can remain pending until the guest completes a message.
-The bounded host queue drops whole MIDI messages on overflow.
+The bounded host queue drops whole MIDI messages on overflow. The first
+overflow in either queue is logged once per device start.
+
+The SCC-1 manual's signal diagram (p. 12) shows MPU output feeding the
+GS section and external MIDI OUT. Only external MIDI IN feeds the MPU.
+The MIDI implementation chart marks System Exclusive transmission with ×.
+The H8 can finish an internal GS data request (RQ1) without stalling
+playback. Its reply is not routed to the guest.
 
 With external MIDI control enabled, Start and Continue start playback
 and Stop ends playback and recording. The MPU forwards each transport
 byte once when realtime output is enabled.
 
-Unsupported core operations stop the synthesizer and log an error instead
-of terminating the host application.
+If the core stops or PCM output stalls, 86Box logs the error and displays
+one alert. Use **Tools > Sound > MIDI output device > Restart device** to
+restart the synthesizer while the guest keeps running.
 
 Build and run the focused tests:
 
@@ -126,12 +138,11 @@ SCC1_ROM_DIR=/path/to/roms/sound/roland/scc1 \
     ctest --test-dir build -R '^SCC1\.' --output-on-failure
 ```
 
-The supplied SCC-1A set passed this test on 2026-10-12. It booted, consumed a
-program change and note-on through the independent MPU-401, rendered stereo
-audio at 64 kHz, and returned to silence after GS reset. Measured AC RMS was
-0.00000000 before the note, 0.03012191 during a sustained organ note, and
-0.00000000 after reset. AC measurements exclude the core's constant idle DAC
-offset. All 13 focused tests passed with the external ROM set supplied.
+The supplied SCC-1A set passed this test on 2026-12-22. After a master
+volume RQ1, the MPU still accepted external MIDI input and the synthesizer
+played a sustained organ note at 64 kHz. Measured AC RMS was 0.00000000
+at idle, 0.01506605 during the note and 0.00000000 after GS reset.
+AC measurements exclude the core's constant idle DAC offset.
 
 ### DOS utility compatibility
 
@@ -189,10 +200,11 @@ files are included in the repository.
 
 ### Full-song playback on upstream 0a8c8fea6
 
-On 2026-12-22 the Linux build passed 15 SCC-1 tests with SCC-1A firmware,
-including host MIDI commands and real-ROM output. The MIDI handler and
-two related MPU regression tests also passed. The device tests deliver
-MPU bytes synchronously. The DOS runs use the emulator's timed transmitter.
+On 2026-12-22 the Linux build passed 30 SCC-1 tests with SCC-1A firmware
+available, plus the MIDI handler and two related MPU regression tests.
+The timing and firmware tests advance the actual MIDI transmitter timer.
+They cover 320 µs byte deadlines, a full transmit queue and reset with
+bytes still pending.
 
 MPUPLAY ran each of the six supplied demos separately to completion on an
 AMI 486 CS4031 under MS-DOS 6.22 at 330h/IRQ2. A test build recorded MPU
@@ -215,8 +227,7 @@ with 66.316 seconds computed from the MIDI tempo map. The complete MIDI
 file lasts 81.28 seconds including the introduction and final sustain.
 All six demos matched their note-on pitch sequences.
 
-After the transport and byte timing fixes, all 28 SCC-1 tests passed
-with SCC-1A firmware available. A second full run of all six demos
+After the transport and byte timing fixes, a full run of all six demos
 matched the 19,904 expected note events, including MPU retriggers.
 The MCU UART had consumed each timed byte before the next arrived.
 MPUPLAY also played a short test file on all 24 port and IRQ combinations,
@@ -224,11 +235,8 @@ using a RAM disk for IRQ 6. SCMODE and MPUPLAY completed both mode changes
 at 332h/IRQ3.
 
 Original SCC-1 firmware remains unverified because R15199774 is absent
-from the supplied archives. Captured PCM was measured, not auditioned;
-instrument accuracy and GS/MT-32 parameter readback were not verified.
-The upstream core does not deliver synthesizer UART transmit data back to
-the guest, so synthesizer SysEx readback is not implemented. The standalone
-MPU's external MIDI input support remains available.
+from the supplied archives. PCM measurements do not establish instrument
+accuracy. Physical hardware was unavailable for comparison.
 
-Hardware reference: Roland SCC-1 Owner's Manual, appendix page 22:
-https://theretroweb.com/expansioncard/documentation/roland-scc-1-6784d7e434969197043274.pdf
+See the [Roland SCC-1 Owner's Manual](https://theretroweb.com/expansioncard/documentation/roland-scc-1-6784d7e434969197043274.pdf),
+pages 12 and 22 and the MIDI implementation chart.

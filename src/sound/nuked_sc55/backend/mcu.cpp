@@ -173,6 +173,9 @@ void MCU_DeviceWrite(mcu_t& mcu, uint32_t address, uint8_t data)
     case DEV_P7DDR:
         break;
     case DEV_SCR:
+        // Firmware can enable TX interrupts while the transmit register is already empty.
+        MCU_Interrupt_SetRequest(mcu, INTERRUPT_SOURCE_UART_TX,
+                                 (data & 0xa0) == 0xa0 && (mcu.dev_register[DEV_SSR] & 0x80));
         break;
     case DEV_WCR:
         break;
