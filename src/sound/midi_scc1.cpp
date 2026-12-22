@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 #include "nuked_sc55/backend/emu.h"
 #include "nuked_sc55/backend/standard_romsets.h"
@@ -19,7 +20,9 @@ extern "C" {
 #include <86box/machine.h>
 #include <86box/mem.h>
 #include <86box/midi.h>
+#include <86box/plat.h>
 #include <86box/rom.h>
+#include <86box/ui.h>
 #include <86box/sound.h>
 }
 
@@ -31,11 +34,11 @@ static const struct {
     RomLocation location;
     size_t size;
 } scc1_roms[] = {
-    { "roms/sound/roland/scc1/cm300_rom1.bin", RomLocation::ROM1, 0x8000 },
-    { "roms/sound/roland/scc1/cm300_rom2.bin", RomLocation::ROM2, 0x40000 },
-    { "roms/sound/roland/scc1/cm300_waverom1.bin", RomLocation::WAVEROM1, 0x100000 },
-    { "roms/sound/roland/scc1/cm300_waverom2.bin", RomLocation::WAVEROM2, 0x100000 },
-    { "roms/sound/roland/scc1/cm300_waverom3.bin", RomLocation::WAVEROM3, 0x100000 }
+    { "cm300_rom1.bin", RomLocation::ROM1, 0x8000 },
+    { "cm300_rom2.bin", RomLocation::ROM2, 0x40000 },
+    { "cm300_waverom1.bin", RomLocation::WAVEROM1, 0x100000 },
+    { "cm300_waverom2.bin", RomLocation::WAVEROM2, 0x100000 },
+    { "cm300_waverom3.bin", RomLocation::WAVEROM3, 0x100000 }
 };
 
 struct scc1_t {
@@ -52,8 +55,15 @@ static scc1_t *scc1;
 static bool
 scc1_load_roms(RomsetInfo &roms)
 {
+    const char *folder = device_get_config_string("rom_path");
+    const bool custom = folder && *folder;
+    std::string prefix = custom ? folder : "roms/sound/roland/scc1/";
+    if (prefix.back() != '/' && prefix.back() != '\\')
+        prefix += '/';
     for (const auto &rom : scc1_roms) {
-        std::unique_ptr<FILE, int (*)(FILE *)> file(rom_fopen(rom.path, (char *) "rb"), fclose);
+        const auto path = prefix + rom.path;
+        std::unique_ptr<FILE, int (*)(FILE *)> file(
+            custom ? plat_fopen(path.c_str(), "rb") : rom_fopen(path.c_str(), (char *) "rb"), fclose);
         if (!file || fseek(file.get(), 0, SEEK_END) || ftell(file.get()) != (long) rom.size)
             return false;
         auto &data = roms.rom_data[(size_t) rom.location];
@@ -84,17 +94,6 @@ scc1_supported_roms(RomsetInfo &roms)
             return true;
     }
     return false;
-}
-
-static int
-scc1_available(void)
-{
-    try {
-        RomsetInfo roms;
-        return scc1_load_roms(roms) && scc1_supported_roms(roms);
-    } catch (const std::bad_alloc &) {
-        return 0;
-    }
 }
 
 static void
@@ -191,7 +190,10 @@ scc1_init(const device_t *)
     try {
         auto dev = std::make_unique<scc1_t>();
         if (!scc1_load_roms(dev->roms) || !scc1_supported_roms(dev->roms)) {
-            pclog("SCC-1: missing, unreadable or unsupported ROM set.\n");
+            char title[] = "Roland SCC-1";
+            char message[] = "Missing or unsupported SCC-1 ROM set. Select the folder containing "
+                             "all five cm300_*.bin files in the MIDI output settings.";
+            ui_msgbox_header(MBX_ERROR, title, message);
             return nullptr;
         }
         return scc1_start(std::move(dev));
@@ -208,6 +210,11 @@ scc1_close(void *priv)
     scc1 = nullptr;
 }
 
+static const device_config_t scc1_config[] = {
+    { .name = "rom_path", .description = "ROM folder", .type = CONFIG_DIRNAME, .default_string = "" },
+    { .name = "", .description = "", .type = CONFIG_END }
+};
+
 extern const device_t scc1_device = {
     .name = "Roland SCC-1",
     .internal_name = "scc1",
@@ -216,8 +223,8 @@ extern const device_t scc1_device = {
     .init = scc1_init,
     .close = scc1_close,
     .reset = nullptr,
-    .available = scc1_available,
+    .available = nullptr,
     .speed_changed = nullptr,
     .force_redraw = nullptr,
-    .config = nullptr
+    .config = scc1_config
 };

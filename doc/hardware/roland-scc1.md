@@ -21,7 +21,10 @@ SCC-1.
 
 ## ROM installation
 
-Place these files under `sound/roland/scc1/` in an 86Box ROM search path:
+In **Sound**, select **Roland SCC-1** and click the configure button next to
+MIDI output. Set **ROM folder** to the directory containing all five files.
+This saves `rom_path` in `[Roland SCC-1]` for that machine. Leave it blank
+to search `sound/roland/scc1/` under the usual 86Box ROM roots.
 
 | Filename | Size | Contents |
 | --- | ---: | --- |
@@ -39,7 +42,7 @@ Supported program/MCU pairs:
 | SCC-1 v1.20 | R15199774 | R15279812 |
 | SCC-1A | R00128523 | R00128567 |
 
-The device is offered only for an entire recognized set. Sizes and SHA-256
+The synthesizer starts only with a complete recognized set. Sizes and SHA-256
 hashes must match the upstream CM-300/SCC-1 definitions. Sample ROMs must
 remain in their original physical dump format; the loader decodes their
 address/data wiring. ROM images are not distributed with the code.

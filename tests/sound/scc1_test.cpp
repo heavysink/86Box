@@ -17,6 +17,7 @@ namespace {
 std::map<std::string, std::vector<uint8_t>> rom_files;
 midi_device_t *output;
 bool isa = true;
+const char *rom_folder = "";
 int output_rate, output_samples, audio_buffers;
 bool capture_audio;
 std::vector<int16_t> captured_audio;
@@ -32,12 +33,16 @@ extern "C" {
 int machine, midi_output_device_current;
 uint8_t MIDI_evt_len[256];
 
+int ui_msgbox_header(int, char *, char *) { return 0; }
+const char *device_get_config_string(const char *name) { return !strcmp(name, "rom_path") ? rom_folder : nullptr; }
+FILE *plat_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 FILE *rom_fopen(const char *path, char *)
 {
     // Production rom_fopen searches configured ROM roots only for this prefix.
-    if (strncmp(path, "roms/", 5))
+    constexpr char prefix[] = "roms/sound/roland/scc1/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1))
         return nullptr;
-    auto it = rom_files.find(path);
+    auto it = rom_files.find(path + sizeof(prefix) - 1);
     if (it == rom_files.end())
         return nullptr;
     FILE *file = tmpfile();
@@ -118,6 +123,7 @@ protected:
         added_device = nullptr;
         mpu401_standalone_enable = 0;
         midi_output_device_current = 1;
+        rom_folder = "";
         configured_base = 0x330;
         configured_irq = 2;
         for (const auto &rom : scc1_roms)
@@ -159,7 +165,7 @@ TEST_F(SCC1, RequiresEveryRomAtExactSize)
         data.resize(rom.size);
     }
     rom_files.erase(scc1_roms[0].path);
-    EXPECT_FALSE(scc1_device.available());
+    EXPECT_FALSE(scc1_load_roms(roms));
 }
 
 TEST_F(SCC1, RejectsMachinesWithoutISA)
@@ -335,7 +341,7 @@ TEST_F(SCC1, InvalidJumpersFallBackToFactoryDefaults)
 
 TEST_F(SCC1, RejectsUnknownFirmwareBeforeExecutingIt)
 {
-    EXPECT_FALSE(scc1_device.available());
+    EXPECT_EQ(scc1_device.available, nullptr);
     EXPECT_EQ(scc1_device.init(&scc1_device), nullptr);
     EXPECT_EQ(output, nullptr);
 }
@@ -374,18 +380,21 @@ TEST_F(SCC1, PacesBySamplesWith24VoiceFirmware)
     EXPECT_FALSE(scc1->failed);
 }
 
+TEST_F(SCC1, ExplicitFolderDoesNotFallBackToDefaultRoms)
+{
+    EXPECT_EQ(scc1_device.config[0].type, CONFIG_DIRNAME);
+    EXPECT_STREQ(scc1_device.config[0].name, "rom_path");
+    rom_folder = "nonexistent SCC-1 folder/";
+    RomsetInfo roms;
+    EXPECT_FALSE(scc1_load_roms(roms));
+}
+
 TEST_F(SCC1, ExternalRomPlayback)
 {
     const char *directory = getenv("SCC1_ROM_DIR");
     if (!directory)
         GTEST_SKIP() << "Set SCC1_ROM_DIR to a complete, named SCC-1 ROM set";
-    for (const auto &rom : scc1_roms) {
-        const auto path = std::filesystem::path(directory) / std::filesystem::path(rom.path).filename();
-        std::ifstream file(path, std::ios::binary);
-        ASSERT_TRUE(file.is_open()) << path;
-        rom_files[rom.path] = {std::istreambuf_iterator<char>(file), {}};
-    }
-    ASSERT_TRUE(scc1_device.available());
+    rom_folder = directory;
     ASSERT_NE(scc1_device.init(&scc1_device), nullptr);
     std::unique_ptr<mpu_t, void (*)(void *)> mpu(
         static_cast<mpu_t *>(scc1_mpu401_device.init(&scc1_mpu401_device)), scc1_mpu401_device.close);
