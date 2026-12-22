@@ -122,6 +122,7 @@ typedef struct mpu_t {
         uint8_t  amask;
         uint8_t  queued_eois;
         uint8_t  last_rtcmd;
+        uint8_t  input_status;
         uint16_t midi_mask;
         uint16_t req_mask;
         uint32_t command_byte;

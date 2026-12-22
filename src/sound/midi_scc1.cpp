@@ -7,6 +7,7 @@
  */
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -47,6 +48,13 @@ struct scc1_t {
     int16_t buffer[SCC1_FRAMES * 2]{};
     int frames = 0;
     uint64_t samples = 0;
+    uint64_t poll_sample = 0;
+    uint128_t poll_time = 0;
+    uint8_t status = 0;
+    uint8_t remaining = 0;
+    bool restore_status = false;
+    uint8_t host_bytes[uart_buffer_size - 1]{};
+    unsigned int host_len = 0;
     bool failed = false;
 };
 
@@ -112,50 +120,110 @@ scc1_sample(void *priv, const AudioFrame<int32_t> &sample)
     }
 }
 
+static unsigned int
+scc1_uart_space()
+{
+    const auto &mcu = scc1->emu.GetMCU();
+    return (uart_buffer_size - 1 + mcu.uart_read_ptr - mcu.uart_write_ptr) % uart_buffer_size;
+}
+
 static void
-scc1_poll(void)
+scc1_flush_host()
+{
+    if (!scc1->host_len || scc1->remaining || scc1->status == 0xf0 || scc1->host_len > scc1_uart_space())
+        return;
+    scc1->emu.PostMIDI({scc1->host_bytes, scc1->host_len});
+    scc1->host_len = 0;
+    scc1->restore_status = scc1->status >= 0x80 && scc1->status < 0xf0;
+}
+
+static void
+scc1_render_until(uint64_t end)
 {
     if (scc1->failed)
         return;
     try {
         /* Pace by PCM samples, as the MCU clock differs between models. */
-        const auto end = scc1->samples + SCC1_FRAMES;
         const auto deadline = scc1->emu.GetMCU().cycles + 480000;
         while (scc1->samples < end) {
             if (scc1->emu.GetMCU().cycles >= deadline)
                 throw std::runtime_error("PCM output stalled");
             scc1->emu.Step();
         }
+        scc1_flush_host();
     } catch (const std::exception &error) {
         pclog("SCC-1: synthesizer stopped: %s\n", error.what());
         scc1->failed = true;
     }
 }
 
+static void
+scc1_poll(void)
+{
+    scc1->poll_time = timer_get_now_u64();
+    scc1->poll_sample += SCC1_FRAMES;
+    scc1_render_until(scc1->poll_sample);
+}
+
+/* Use the transmitter's emulated deadline, even when several timers fire in one CPU slice. */
+static void
+scc1_sync()
+{
+    const auto elapsed = (int128_t) (timer_get_now_u64() - scc1->poll_time);
+    const auto period = TIMER_USEC * (1000000 / RENDER_RATE);
+    if (elapsed > 0 && period) {
+        const auto frames = elapsed >= period ? SCC1_FRAMES : (uint64_t) (elapsed * SCC1_FRAMES / period);
+        scc1_render_until(scc1->poll_sample + frames);
+    }
+}
+
 static int
 scc1_write(uint8_t byte)
 {
-    if (scc1->failed)
+    scc1_sync();
+    const bool restore = scc1->restore_status && byte < 0x80;
+    if (scc1->failed || scc1_uart_space() < (restore ? 2u : 1u))
         return 1;
-    auto &mcu = scc1->emu.GetMCU();
-    /* Preserve unread bytes when a guest overruns the synthesizer's UART. */
-    if ((mcu.uart_write_ptr + 1) % uart_buffer_size != mcu.uart_read_ptr)
-        scc1->emu.PostMIDI(byte);
+    if (restore)
+        scc1->emu.PostMIDI(scc1->status);
+    scc1->emu.PostMIDI(byte);
+    if (byte >= 0xf8)
+        return 1;
+
+    /* Track message boundaries without buffering guest SysEx or delaying its bytes. */
+    scc1->restore_status = false;
+    if (byte >= 0x80) {
+        scc1->status = byte;
+        const auto length = MIDI_evt_len[byte];
+        scc1->remaining = length ? length - 1 : 0;
+    } else {
+        if (!scc1->remaining && scc1->status >= 0x80 && scc1->status < 0xf0)
+            scc1->remaining = MIDI_evt_len[scc1->status] - 1;
+        if (scc1->remaining)
+            --scc1->remaining;
+    }
+    scc1_flush_host();
     return 1;
 }
 
-// Host MIDI commands bypass the guest byte stream.
 static void
 scc1_send_bytes(uint8_t *data, unsigned int length)
 {
-    for (unsigned int i = 0; i < length; ++i)
-        scc1_write(data[i]);
+    scc1_sync();
+    if (scc1->failed || length > sizeof(scc1->host_bytes) - scc1->host_len)
+        return;
+    memcpy(scc1->host_bytes + scc1->host_len, data, length);
+    scc1->host_len += length;
+    scc1_flush_host();
 }
 
 static void
 scc1_msg(uint8_t *msg)
 {
-    scc1_send_bytes(msg, MIDI_evt_len[msg[0]]);
+    if (msg[0] >= 0xf8)
+        scc1_write(msg[0]);
+    else
+        scc1_send_bytes(msg, MIDI_evt_len[msg[0]]);
 }
 
 static void *
@@ -171,6 +239,7 @@ scc1_start(std::unique_ptr<scc1_t> dev)
         return nullptr;
     dev->emu.Reset();
     dev->emu.SetSampleCallback(scc1_sample, dev.get());
+    dev->poll_time = timer_get_now_u64();
     al_set_midi(SCC1_RATE, SCC1_FRAMES * 2);
     midi->play_msg = scc1_msg;
     midi->play_sysex = scc1_send_bytes;

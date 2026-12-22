@@ -83,10 +83,23 @@ The core is vendored from jcmoyer/Nuked-SC55 at revision
 Only the core and SCC-1 adapter require C++23. No plugin installation,
 network access during builds, or additional runtime library is needed.
 
-The MIDI adapter passes raw bytes, including running status, SysEx and
-realtime messages, into the MCU UART. Rendering runs on the emulator
-thread and is paced by 64 kHz PCM output, using the existing host MIDI
-audio stream. A full UART preserves pending bytes and drops new bytes.
+The MIDI adapter streams raw guest bytes into the MCU UART. It advances
+the synthesizer to each MPU transmitter deadline (320 µs per byte) at
+64 kHz PCM resolution. The MIDI audio stream still receives 640 stereo
+frames per 10 ms block. A full UART preserves unread bytes and drops
+new guest bytes.
+
+Host resets and All Notes Off wait for a guest message boundary, including
+the end of a SysEx transfer. If the guest resumes with running status, the
+adapter restores the channel status before the next data byte. Realtime
+bytes can pass through at any point. If a guest leaves a message unfinished,
+host commands can remain pending until the guest completes a message.
+The bounded host queue drops whole MIDI messages on overflow.
+
+With external MIDI control enabled, Start and Continue start playback
+and Stop ends playback and recording. The MPU forwards each transport
+byte once when realtime output is enabled.
+
 Unsupported core operations stop the synthesizer and log an error instead
 of terminating the host application.
 
@@ -201,6 +214,14 @@ first-to-last note-on interval fell from 151.46 to 66.36 seconds, compared
 with 66.316 seconds computed from the MIDI tempo map. The complete MIDI
 file lasts 81.28 seconds including the introduction and final sustain.
 All six demos matched their note-on pitch sequences.
+
+After the transport and byte timing fixes, all 28 SCC-1 tests passed
+with SCC-1A firmware available. A second full run of all six demos
+matched the 19,904 expected note events, including MPU retriggers.
+The MCU UART had consumed each timed byte before the next arrived.
+MPUPLAY also played a short test file on all 24 port and IRQ combinations,
+using a RAM disk for IRQ 6. SCMODE and MPUPLAY completed both mode changes
+at 332h/IRQ3.
 
 Original SCC-1 firmware remains unverified because R15199774 is absent
 from the supplied archives. Captured PCM was measured, not auditioned;

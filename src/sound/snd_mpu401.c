@@ -253,6 +253,7 @@ MPU401_ClrQueue(mpu_t *mpu)
     mpu->queue_pos               = 0;
     mpu->rec_queue_used          = 0;
     mpu->rec_queue_pos           = 0;
+    mpu->state.rec_copy          = 0;
     mpu->state.sysex_in_finished = 1;
     mpu->state.irq_pending       = 0;
     MPU401_UpdateIRQ(mpu, 0);
@@ -404,22 +405,16 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
             switch (val & 3) { /* MIDI realtime messages */
                 case 1:
                     mpu->state.last_rtcmd = 0xfc;
-                    if (mpu->filter.rt_out)
-                        MPU401_RealTime(mpu, 0xfc);
                     mpu->clock.meas_old = mpu->clock.measure_counter;
                     mpu->clock.cth_old  = mpu->clock.cth_counter;
                     break;
                 case 2:
                     mpu->state.last_rtcmd = 0xfa;
-                    if (mpu->filter.rt_out)
-                        MPU401_RealTime(mpu, 0xfb);
                     mpu->clock.measure_counter = mpu->clock.meas_old = 0;
                     mpu->clock.cth_counter = mpu->clock.cth_old = 0;
                     break;
                 case 3:
-                    mpu->state.last_rtcmd = 0xfc;
-                    if (mpu->filter.rt_out)
-                        MPU401_RealTime(mpu, 0xfa);
+                    mpu->state.last_rtcmd = 0xfb;
                     mpu->clock.measure_counter = mpu->clock.meas_old;
                     mpu->clock.cth_counter     = mpu->clock.cth_old;
                     break;
@@ -427,6 +422,8 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                 default:
                     break;
             }
+            if ((val & 3) && mpu->filter.rt_out)
+                MPU401_RealTime(mpu, mpu->state.last_rtcmd);
             switch (val & 0xc) { /* Playing */
                 case 0x4:        /* Stop */
                     mpu->state.playing = 0;
@@ -438,7 +435,9 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                 case 0x8: /* Start */
                     mpu->state.playing = 1;
                     MPU401_StartClock(mpu);
-                    MPU401_ClrQueue(mpu);
+                    /* Internal commands must preserve pending MIDI input and guest replies. */
+                    if (!mpu->state.block_ack)
+                        MPU401_ClrQueue(mpu);
                     break;
 
                 default:
@@ -456,9 +455,13 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                 case 0x10: /* Stop */
                     mpu->state.rec = M_RECOFF;
                     MPU401_StopClock(mpu);
-                    MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
-                    MPU401_QueueByte(mpu, mpu->clock.rec_counter);
-                    MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_END);
+                    if (mpu->state.block_ack)
+                        mpu->state.block_ack = 0;
+                    else {
+                        MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
+                        MPU401_QueueByte(mpu, mpu->clock.rec_counter);
+                        MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_END);
+                    }
                     mpu->filter.prchg_mask = 0;
                     mpu->clock.rec_counter = 0;
                     return;
@@ -1426,7 +1429,6 @@ MPU401_InputMsg(void *priv, uint8_t *msg, uint32_t len)
     mpu_t         *mpu = (mpu_t *) priv;
     int            i;
     int            tick;
-    static uint8_t old_msg = 0;
     uint8_t        key;
     uint8_t        recdata[2];
     uint8_t        recmsg[4];
@@ -1445,13 +1447,22 @@ MPU401_InputMsg(void *priv, uint8_t *msg, uint32_t len)
     mpu401_log("MPU401 Input Msg\n");
 
     if (mpu->intelligent && (mpu->mode == M_INTELLIGENT)) {
+        /* Input handlers share an exactly sized packet, including one-byte realtime events. */
+        uint8_t packet[3] = { 0 };
+        if (!len || len > sizeof(packet))
+            return;
         if (msg[0] < 0x80) {
-            /* Expand running status */
-            msg[2] = msg[1];
-            msg[1] = msg[0];
-            msg[0] = old_msg;
+            if (!mpu->state.input_status || len >= sizeof(packet))
+                return;
+            packet[0] = mpu->state.input_status;
+            memcpy(packet + 1, msg, len);
+            ++len;
+        } else {
+            if (msg[0] < 0xf8)
+                mpu->state.input_status = msg[0] < 0xf0 ? msg[0] : 0;
+            memcpy(packet, msg, len);
         }
-        old_msg  = msg[0];
+        msg      = packet;
         chan     = msg[0] & 0xf;
         chrefnum = mpu->ch_toref[chan];
         key      = msg[1] & 0x7f;
@@ -1585,21 +1596,15 @@ MPU401_InputMsg(void *priv, uint8_t *msg, uint32_t len)
                                 break;
                             case 0xfa:
                                 mpu->state.block_ack = 1;
-                                MPU401_WriteCommand(mpu, 0xa); /* Start, play. */
-                                if (mpu->filter.rt_out)
-                                    MPU401_RealTime(mpu, msg[0]);
+                                MPU401_WriteCommand(mpu, 0x0a); /* Start, play. */
                                 break;
                             case 0xfb:
                                 mpu->state.block_ack = 1;
-                                MPU401_WriteCommand(mpu, 0xb); /* Continue, play. */
-                                if (mpu->filter.rt_out)
-                                    MPU401_RealTime(mpu, msg[0]);
+                                MPU401_WriteCommand(mpu, 0x0b); /* Continue, play. */
                                 break;
                             case 0xfc:
                                 mpu->state.block_ack = 1;
-                                MPU401_WriteCommand(mpu, 0xd); /* Stop: Play, rec, midi */
-                                if (mpu->filter.rt_out)
-                                    MPU401_RealTime(mpu, msg[0]);
+                                MPU401_WriteCommand(mpu, 0x15); /* Stop playback, recording and MIDI. */
                                 break;
 
                             default:

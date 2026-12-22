@@ -72,6 +72,8 @@ void *device_add(const device_t *device) { added_device = device; return nullptr
 int device_get_config_int(const char *name) { return !strcmp(name, "irq") ? configured_irq : 0; }
 int device_get_config_hex16(const char *) { return configured_base; }
 uint64_t TIMER_USEC = 1ULL << 32, tsc;
+int timer_cb_active;
+uint128_t timer_cb_ts;
 void fatal(const char *, ...) { abort(); }
 void midi_clear_buffer(void) {}
 void midi_reset(void) {}
@@ -116,6 +118,12 @@ class SCC1 : public testing::Test {
 protected:
     void SetUp() override
     {
+        tsc = timer_cb_ts = 0;
+        timer_cb_active = 0;
+        for (int i = 0x80; i < 0xf0; ++i)
+            MIDI_evt_len[i] = (i >= 0xc0 && i < 0xe0) ? 2 : 3;
+        MIDI_evt_len[0xf2] = 3;
+        MIDI_evt_len[0xf8] = 1;
         isa = true;
         output = nullptr;
         audio_buffers = 0;
@@ -144,6 +152,7 @@ protected:
     }
     void TearDown() override
     {
+        midi_in = nullptr;
         if (scc1)
             scc1_device.close(scc1);
         free(output);
@@ -221,13 +230,104 @@ TEST_F(SCC1, AcceptsHostMidiCommands)
     ASSERT_NE(StartSynthetic(), nullptr);
     uint8_t msg[] = {0xb0, 123, 0, 0};
     uint8_t reset[] = {0xf0, 0x41, 0xf7};
-    MIDI_evt_len[0xb0] = 3;
     output->play_msg(msg);
     output->play_sysex(reset, sizeof(reset));
     auto &mcu = scc1->emu.GetMCU();
     ASSERT_EQ(mcu.uart_write_ptr, 6u);
     EXPECT_EQ(memcmp(mcu.uart_buffer, msg, 3), 0);
     EXPECT_EQ(memcmp(mcu.uart_buffer + 3, reset, sizeof(reset)), 0);
+}
+
+TEST_F(SCC1, HostCommandsWaitForGuestMessagesAndRestoreRunningStatus)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    auto &mcu = scc1->emu.GetMCU();
+    uint8_t off[] = {0xb0, 123, 0}, reset[] = {0xf0, 0x41, 0xf7}, clock[] = {0xf8};
+    output->write(0x90);
+    output->write(60);
+    output->play_msg(off);
+    output->play_msg(clock);
+    EXPECT_EQ(mcu.uart_write_ptr, 3u);
+    output->write(100);
+    output->write(0xf8);
+    output->write(61);
+    output->play_sysex(reset, sizeof(reset));
+    output->write(101);
+    output->write(62);
+    output->write(102);
+    output->play_msg(off);
+    output->write(0xc1); // Explicit status supersedes the interrupted running status.
+    output->write(2);
+    output->play_msg(off);
+    output->write(3);
+    const uint8_t expected[] = {0x90, 60, 0xf8, 100, 0xb0, 123, 0, 0xf8,
+                                0x90, 61, 101, 0xf0, 0x41, 0xf7, 0x90, 62, 102,
+                                0xb0, 123, 0, 0xc1, 2, 0xb0, 123, 0, 0xc1, 3};
+    ASSERT_EQ(mcu.uart_write_ptr, sizeof(expected));
+    EXPECT_EQ(memcmp(mcu.uart_buffer, expected, sizeof(expected)), 0);
+}
+
+TEST_F(SCC1, HostCommandsDoNotSplitSysExOrSystemCommon)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    auto &mcu = scc1->emu.GetMCU();
+    uint8_t off[] = {0xb0, 123, 0}, reset[] = {0xf0, 0x41, 0xf7};
+    output->write(0xf0);
+    output->write(0x7d);
+    output->play_sysex(reset, sizeof(reset));
+    output->write(0xf8);
+    output->play_msg(off);
+    output->write(1);
+    EXPECT_EQ(mcu.uart_write_ptr, 4u);
+    output->write(0xf7);
+    output->write(0xf2);
+    output->play_msg(off);
+    output->write(2);
+    output->write(3);
+    const uint8_t expected[] = {0xf0, 0x7d, 0xf8, 1, 0xf7, 0xf0, 0x41, 0xf7,
+                                0xb0, 123, 0, 0xf2, 2, 3, 0xb0, 123, 0};
+    ASSERT_EQ(mcu.uart_write_ptr, sizeof(expected));
+    EXPECT_EQ(memcmp(mcu.uart_buffer, expected, sizeof(expected)), 0);
+}
+
+TEST_F(SCC1, HostMessagesAreNeverTruncatedAtUartCapacity)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    auto &mcu = scc1->emu.GetMCU();
+    uint8_t off[] = {0xb0, 123, 0};
+    mcu.uart_write_ptr = uart_buffer_size - 3;
+    output->play_msg(off);
+    EXPECT_EQ(mcu.uart_write_ptr, uart_buffer_size - 3);
+    mcu.uart_read_ptr = 1;
+    output->poll();
+    EXPECT_EQ(mcu.uart_write_ptr, 0u);
+    EXPECT_EQ(memcmp(mcu.uart_buffer + uart_buffer_size - 3, off, 3), 0);
+}
+
+TEST_F(SCC1, RendersToEachMidiDeadlineWithoutAddingExtraAudio)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    PCM_Write(scc1->emu.GetPCM(), 0x3d, 28);
+    PCM_Write(scc1->emu.GetPCM(), 0x3c, 0x40);
+    timer_cb_active = 1;
+    tsc = 30000; // The CPU has run past the deadlines of these timer callbacks.
+    for (unsigned i = 0; i < 64; ++i) {
+        const auto us = i * MIDI_BYTE_US;
+        if (i && us / 10000 != (us - MIDI_BYTE_US) / 10000) {
+            timer_cb_ts = (us / 10000) * 10000 * TIMER_USEC;
+            output->poll();
+            EXPECT_EQ(scc1->samples, us / 10000 * 640u);
+        }
+        timer_cb_ts = us * TIMER_USEC;
+        output->write(0xf8);
+        const auto target = us * 64 / 1000;
+        EXPECT_GE(scc1->samples, target);
+        EXPECT_LE(scc1->samples, target + 1);
+    }
+    timer_cb_ts = 30000 * TIMER_USEC;
+    output->poll();
+    EXPECT_EQ(scc1->samples, 1920u);
+    EXPECT_EQ(audio_buffers, 3);
 }
 
 TEST_F(SCC1, ForcesIndependentMPUAndPreservesOtherBackends)
@@ -295,6 +395,108 @@ static void command(uint8_t cmd, std::initializer_list<uint8_t> data = {})
     ASSERT_EQ(io_read(installed_base, io_priv), MSG_MPU_ACK);
     for (auto byte : data)
         io_write(installed_base, byte, io_priv);
+}
+
+TEST_F(SCC1, TransportCommandsSendAndRememberTheSameByte)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    midi_t input{};
+    input.midi_realtime = 1;
+    midi_in = &input;
+    mpu_t mpu{};
+    mpu401_init(&mpu, 0x330, 2, M_INTELLIGENT, 0);
+    auto &mcu = scc1->emu.GetMCU();
+    const auto start = mcu.uart_write_ptr;
+    command(0x02);
+    EXPECT_EQ(mpu.state.last_rtcmd, 0xfa);
+    mpu.clock.measure_counter = 12;
+    command(0x01);
+    mpu.clock.measure_counter = 0;
+    command(0x03);
+    EXPECT_EQ(mpu.state.last_rtcmd, 0xfb);
+    EXPECT_EQ(mpu.clock.measure_counter, 12);
+    command(0x20);
+    EXPECT_EQ(mpu.state.rec, M_RECON);
+    const uint8_t expected[] = {0xfa, 0xfc, 0xfb};
+    ASSERT_EQ(mcu.uart_write_ptr, start + sizeof(expected));
+    EXPECT_EQ(memcmp(mcu.uart_buffer + start, expected, sizeof(expected)), 0);
+    EXPECT_EQ(io_read(installed_base, io_priv), 0); // Initial recording counter.
+    mpu.clock.rec_counter = 42;
+    command(0x15);
+    EXPECT_EQ(io_read(installed_base, io_priv), 42);
+    EXPECT_EQ(io_read(installed_base, io_priv), MSG_MPU_END);
+    EXPECT_FALSE(mpu.queue_used);
+}
+
+TEST_F(SCC1, ExternalTransportControlsPlaybackAndRecordingOnce)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    midi_t input{};
+    input.midi_realtime = 1;
+    midi_in = &input;
+    mpu_t mpu{};
+    mpu401_init(&mpu, 0x330, 2, M_INTELLIGENT, 0);
+    auto &mcu = scc1->emu.GetMCU();
+    command(0x30); // Disable All Notes Off to isolate transport bytes.
+    command(0x20);
+    ASSERT_EQ(mpu.state.rec, M_RECSTB);
+    const auto transport = [&](uint8_t byte, bool forward) {
+        const auto start = mcu.uart_write_ptr;
+        MPU401_InputMsg(&mpu, &byte, 1);
+        EXPECT_EQ(mcu.uart_write_ptr, start + forward);
+        if (forward) {
+            EXPECT_EQ(mcu.uart_buffer[start], byte);
+        }
+        // MIDI input packet only, with no extra command acknowledgement or recording reply.
+        EXPECT_EQ(io_read(installed_base, io_priv), 0xff);
+        EXPECT_EQ(io_read(installed_base, io_priv), byte);
+        EXPECT_FALSE(mpu.queue_used);
+        EXPECT_FALSE(mpu.state.block_ack);
+    };
+    transport(0xfa, true);
+    EXPECT_TRUE(mpu.state.playing);
+    EXPECT_EQ(mpu.state.rec, M_RECON);
+    EXPECT_TRUE(timer_is_enabled(&mpu.mpu401_event_callback));
+    transport(0xfc, true);
+    EXPECT_FALSE(mpu.state.playing);
+    EXPECT_EQ(mpu.state.rec, M_RECOFF);
+    EXPECT_FALSE(timer_is_enabled(&mpu.mpu401_event_callback));
+    transport(0xfb, true);
+    EXPECT_TRUE(mpu.state.playing);
+    EXPECT_EQ(mpu.state.last_rtcmd, 0xfb);
+    command(0x90); // Ignore external transport.
+    transport(0xfc, false);
+    EXPECT_TRUE(mpu.state.playing);
+    command(0x91);
+    command(0x32); // Stop locally without forwarding.
+    command(0x95); // The clock to the host runs independently of playback.
+    transport(0xfc, false);
+    EXPECT_FALSE(mpu.state.playing);
+    EXPECT_TRUE(timer_is_enabled(&mpu.mpu401_event_callback));
+    command(0x94);
+    EXPECT_FALSE(timer_is_enabled(&mpu.mpu401_event_callback));
+}
+
+TEST_F(SCC1, RealtimeInputPreservesEachPortsRunningStatus)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    mpu_t first{}, second{};
+    mpu401_init(&first, 0x330, 2, M_INTELLIGENT, 0);
+    mpu401_init(&second, 0x332, 3, M_INTELLIGENT, 0);
+    uint8_t on[] = {0x90, 60, 100}, program[] = {0xc1, 1}, start = 0xfa, next[] = {61, 90};
+    MPU401_InputMsg(&first, on, sizeof(on));
+    MPU401_InputMsg(&second, program, sizeof(program));
+    MPU401_InputMsg(&first, &start, 1);
+    auto &mcu = scc1->emu.GetMCU();
+    const auto pos = mcu.uart_write_ptr;
+    MPU401_InputMsg(&first, next, sizeof(next));
+    EXPECT_EQ(next[0], 61);
+    EXPECT_EQ(next[1], 90);
+    const uint8_t expected[] = {0x90, 61, 90};
+    ASSERT_EQ(mcu.uart_write_ptr, pos + sizeof(expected));
+    EXPECT_EQ(memcmp(mcu.uart_buffer + pos, expected, sizeof(expected)), 0);
+    mpu401_reset(&first);
+    EXPECT_EQ(first.state.input_status, 0);
 }
 
 TEST_F(SCC1, RetriggersOnlyHeldNotesAndReleasesZeroVelocity)
