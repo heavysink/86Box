@@ -1,7 +1,8 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstring>
 #include <cmath>
-#include <fstream>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <vector>
@@ -288,6 +289,121 @@ TEST_F(SCC1, EveryJumperCombinationSupportsIntelligentAndUARTCommands)
     }
 }
 
+static void command(uint8_t cmd, std::initializer_list<uint8_t> data = {})
+{
+    io_write(installed_base + 1, cmd, io_priv);
+    ASSERT_EQ(io_read(installed_base, io_priv), MSG_MPU_ACK);
+    for (auto byte : data)
+        io_write(installed_base, byte, io_priv);
+}
+
+TEST_F(SCC1, RetriggersOnlyHeldNotesAndReleasesZeroVelocity)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    mpu_t mpu{};
+    mpu401_init(&mpu, 0x330, 2, M_INTELLIGENT, 0);
+    auto &mcu = scc1->emu.GetMCU();
+    const auto start = mcu.uart_write_ptr;
+    command(0xd0, {0x90, 63, 100});
+    command(0xd0, {0x90, 63, 90});
+    command(0xd0, {0x90, 63, 0});
+    command(0xd0, {0x90, 63, 80});
+    command(0xd0, {0x80, 63, 64});
+    const uint8_t expected[] = {0x90, 63, 100, 0x80, 63, 0, 0x90, 63, 90,
+                                0x90, 63, 0, 0x90, 63, 80, 0x80, 63, 64};
+    ASSERT_EQ(mcu.uart_write_ptr, start + sizeof(expected));
+    EXPECT_EQ(memcmp(mcu.uart_buffer + start, expected, sizeof(expected)), 0);
+}
+
+TEST_F(SCC1, MidiInputAndTrackReleaseTheirOwnNotes)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    mpu_t mpu{};
+    mpu401_init(&mpu, 0x330, 2, M_INTELLIGENT, 0);
+    auto &mcu = scc1->emu.GetMCU();
+    uint8_t on[] = {0x90, 60, 80}, off[] = {0x90, 60, 0};
+    command(0xd0, {0x90, 60, 100});
+    MPU401_InputMsg(&mpu, on, sizeof(on));
+    auto start = mcu.uart_write_ptr;
+    MPU401_InputMsg(&mpu, off, sizeof(off));
+    EXPECT_EQ(mcu.uart_write_ptr, start);
+    command(0xd0, {0x80, 60, 64});
+    EXPECT_EQ(mcu.uart_write_ptr, start + 3);
+    MPU401_InputMsg(&mpu, on, sizeof(on));
+    command(0xd0, {0x90, 60, 100});
+    start = mcu.uart_write_ptr;
+    command(0xd0, {0x90, 60, 0});
+    EXPECT_EQ(mcu.uart_write_ptr, start);
+    MPU401_InputMsg(&mpu, off, sizeof(off));
+    EXPECT_EQ(mcu.uart_write_ptr, start + 3);
+
+    command(0xd0, {0x90, 60, 100});
+    MPU401_InputMsg(&mpu, on, sizeof(on));
+    start = mcu.uart_write_ptr;
+    uint8_t allOff[] = {0xb0, 123, 0};
+    MPU401_InputMsg(&mpu, allOff, sizeof(allOff));
+    EXPECT_EQ(mcu.uart_write_ptr, start);
+    command(0xd0, {0x80, 60, 64});
+    EXPECT_EQ(mcu.uart_write_ptr, start + 3);
+}
+
+TEST_F(SCC1, ResetCancelsTrackAndClearsHeldKeys)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    mpu_t mpu{};
+    mpu401_init(&mpu, 0x330, 2, M_INTELLIGENT, 0);
+    command(0xd0, {0x90, 60, 100});
+    uint8_t on[] = {0x90, 61, 80};
+    MPU401_InputMsg(&mpu, on, sizeof(on));
+    command(0xec, {1});
+    command(0xb8);
+    command(0x0a);
+    mpu.mpu401_event_callback.callback(&mpu);
+    ASSERT_EQ(io_read(installed_base, io_priv), 0xf0);
+    io_write(installed_base, 0, io_priv);
+    command(0xff);
+    EXPECT_FALSE(mpu.state.track_req);
+    EXPECT_FALSE(mpu.state.send_now);
+    EXPECT_FALSE(timer_is_enabled(&mpu.mpu401_eoi_callback));
+    EXPECT_EQ(mpu.chanref[0].key[1], 0u);
+    EXPECT_EQ(mpu.inputref[0].key[1], 0u);
+    auto &mcu = scc1->emu.GetMCU();
+    const auto start = mcu.uart_write_ptr;
+    command(0xdf, {0xf0, 0x7d, 1, 0xf7});
+    EXPECT_EQ(mcu.uart_write_ptr, start + 4);
+}
+
+TEST_F(SCC1, TempoRepliesAreDataAndRespectClockLimits)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    for (const auto *device : {&mpu401_device, &scc1_mpu401_device}) {
+        std::unique_ptr<mpu_t, void (*)(void *)> mpu(
+            static_cast<mpu_t *>(device->init(device)), device->close);
+        ASSERT_NE(mpu, nullptr);
+        const int limit = device == &scc1_mpu401_device ? 240 : 208;
+        for (int bpm : {0, 120, 255, 120, 208, 230, 240, 241, 249, 250}) {
+            command(0xe0, {static_cast<uint8_t>(bpm)});
+            command(0xaf);
+            const int expected = std::clamp(bpm, 8, 250);
+            EXPECT_EQ(io_read(installed_base, io_priv), expected);
+            EXPECT_EQ(mpu->clock.freq, 120 * std::min(expected, limit));
+            EXPECT_FALSE(mpu->state.track_req);
+            EXPECT_FALSE(mpu->state.cond_req);
+            auto &mcu = scc1->emu.GetMCU();
+            const auto start = mcu.uart_write_ptr;
+            command(0xdf, {0xf0, 0x7d, 1, 0xf7});
+            EXPECT_EQ(mcu.uart_write_ptr, start + 4);
+        }
+        command(0xe0, {120});
+        command(0x0a);
+        command(0xe1, {32});
+        EXPECT_EQ(timer_get_remaining_us(&mpu->mpu401_event_callback), 8333u);
+        command(0xb1);
+        EXPECT_EQ(mpu->clock.freq, 14400);
+        EXPECT_EQ(timer_get_remaining_us(&mpu->mpu401_event_callback), 4166u);
+    }
+}
+
 TEST_F(SCC1, TrackRejectsMissingStatusAndIgnoresTrailingData)
 {
     ASSERT_NE(StartSynthetic(), nullptr);
@@ -297,12 +413,9 @@ TEST_F(SCC1, TrackRejectsMissingStatusAndIgnoresTrailingData)
     auto &mcu = scc1->emu.GetMCU();
     const auto start = mcu.uart_write_ptr;
     const auto data = [](uint8_t byte) { io_write(installed_base, byte, io_priv); };
-    for (auto command : {0xec, 0xb8, 0x0a}) {
-        io_write(installed_base + 1, command, io_priv);
-        ASSERT_EQ(io_read(installed_base, io_priv), MSG_MPU_ACK);
-        if (command == 0xec)
-            data(1); // Enable track 0.
-    }
+    command(0xec, {1}); // Enable track 0.
+    command(0xb8);
+    command(0x0a);
     const auto request = [&]() {
         mpu->mpu401_event_callback.callback(mpu.get());
         EXPECT_EQ(io_read(installed_base, io_priv), 0xf0);
@@ -341,10 +454,8 @@ TEST_F(SCC1, ConductorAcceptsConsecutiveSysExBeforeTempo)
     auto &mcu = scc1->emu.GetMCU();
     const auto start = mcu.uart_write_ptr;
     const auto data = [](uint8_t byte) { io_write(installed_base, byte, io_priv); };
-    for (auto command : {0xc5, 0x8f, 0xb8, 0x0a}) {
-        io_write(installed_base + 1, command, io_priv);
-        EXPECT_EQ(io_read(installed_base, io_priv), MSG_MPU_ACK);
-    }
+    for (auto cmd : {0xc5, 0x8f, 0xb8, 0x0a})
+        command(cmd);
     mpu->mpu401_event_callback.callback(mpu);
     EXPECT_EQ(io_read(installed_base, io_priv), MSG_MPU_COMMAND_REQ);
     const auto conductor = [&](uint8_t command) {

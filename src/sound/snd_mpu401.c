@@ -133,6 +133,15 @@ MPU401_ReStartClock(mpu_t *mpu)
     }
 }
 
+static void
+MPU401_SetRelativeTempo(mpu_t *mpu, uint8_t value)
+{
+    mpu->clock.old_tempo_rel = mpu->clock.tempo_rel;
+    mpu->clock.tempo_rel     = value;
+    MPU401_ReCalcClock(mpu);
+    MPU401_ReStartClock(mpu);
+}
+
 static __inline void
 MPU401_StartClock(mpu_t *mpu)
 {
@@ -166,8 +175,11 @@ MPU401_RunClock(mpu_t *mpu)
         timer_disable(&mpu->mpu401_event_callback);
 }
 
+/* Keep sequencer events distinct from identical byte values in replies and recordings. */
+enum { MPU_QUEUE_EVENT = 0x100 };
+
 static void
-MPU401_QueueByte(mpu_t *mpu, uint8_t data)
+MPU401_QueueByte(mpu_t *mpu, uint16_t data)
 {
     if (mpu->state.block_ack) {
         mpu->state.block_ack = 0;
@@ -246,8 +258,8 @@ MPU401_ClrQueue(mpu_t *mpu)
     MPU401_UpdateIRQ(mpu, 0);
 }
 
-static void
-MPU401_Reset(mpu_t *mpu)
+void
+mpu401_reset(mpu_t *mpu)
 {
     uint8_t i;
 
@@ -255,36 +267,23 @@ MPU401_Reset(mpu_t *mpu)
     if (!mpu->tx_cb)
         midi_reset();
 
-    mpu->state.irq_pending = 0;
-    MPU401_UpdateIRQ(mpu, 0);
-
     timer_disable(&mpu->mpu401_event_callback);
+    timer_disable(&mpu->mpu401_eoi_callback);
+    memset(&mpu->state, 0, sizeof(mpu->state));
+    MPU401_ClrQueue(mpu);
 
-    mpu->mode                                       = M_INTELLIGENT;
-    mpu->midi_thru                                  = 0;
-    mpu->state.rec                                  = M_RECOFF;
-    mpu->state.eoi_scheduled                        = 0;
-    mpu->state.wsd                                  = 0;
-    mpu->state.wsm                                  = 0;
-    mpu->state.conductor                            = 0;
-    mpu->state.cond_req                             = 0;
-    mpu->state.cond_set                             = 0;
-    mpu->state.playing                              = 0;
-    mpu->state.run_irq                              = 0;
-    mpu->state.cmask                                = 0xff;
-    mpu->state.amask = mpu->state.tmask             = 0;
-    mpu->state.midi_mask                            = 0xffff;
-    mpu->state.command_byte                         = 0;
-    mpu->state.data_len                             = 0;
-    mpu->state.data_pos                             = 0;
-    mpu->state.block_ack                            = 0;
-    mpu->state.sysex_in_finished                    = 1; // Initialize in finished state
+    mpu->mode             = M_INTELLIGENT;
+    mpu->midi_thru        = 0;
+    mpu->state.rec        = M_RECOFF;
+    mpu->state.cmask      = 0xff;
+    mpu->state.midi_mask  = 0xffff;
+    mpu->state.data_onoff = -1;
+
     mpu->clock.tempo = mpu->clock.old_tempo         = 100;
     mpu->clock.timebase = mpu->clock.old_timebase   = 120;
     mpu->clock.tempo_rel = mpu->clock.old_tempo_rel = 0x40;
     mpu->clock.freq_mod                             = 1.0;
     mpu->clock.tempo_grad                           = 0;
-    mpu->state.clock_to_host                        = 0;
     MPU401_StopClock(mpu);
     MPU401_ReCalcClock(mpu);
 
@@ -303,6 +302,8 @@ MPU401_Reset(mpu_t *mpu)
     mpu->filter.commonmsgs_thru                     = 1;
 
     /* Reset channel reference and input tables. */
+    memset(mpu->chanref, 0, sizeof(mpu->chanref));
+    memset(mpu->inputref, 0, sizeof(mpu->inputref));
     for (i = 0; i < 4; i++) {
         mpu->chanref[i].on                          = 1;
         mpu->chanref[i].chan                        = i;
@@ -317,13 +318,6 @@ MPU401_Reset(mpu_t *mpu)
             mpu->ch_toref[i]                        = 4; /* Dummy reftable. */
     }
 
-    /* SB 16 only? */
-    if (!mpu->intelligent)
-        MPU401_ClrQueue(mpu);
-
-    mpu->state.data_onoff                           = -1;
-
-    mpu->state.req_mask                             = 0;
     mpu->condbuf.counter                            = 0;
 
     mpu->condbuf.type                               = T_OVERFLOW;
@@ -462,9 +456,9 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                 case 0x10: /* Stop */
                     mpu->state.rec = M_RECOFF;
                     MPU401_StopClock(mpu);
-                    MPU401_QueueByte(mpu, MSG_MPU_ACK);
+                    MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
                     MPU401_QueueByte(mpu, mpu->clock.rec_counter);
-                    MPU401_QueueByte(mpu, MSG_MPU_END);
+                    MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_END);
                     mpu->filter.prchg_mask = 0;
                     mpu->clock.rec_counter = 0;
                     return;
@@ -486,7 +480,7 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                     break;
             }
         }
-        MPU401_QueueByte(mpu, MSG_MPU_ACK);
+        MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
         /* record counter hack: needed by Prism, but sent only on cmd 0x20/0x26 (or breaks Ballade) */
         uint8_t rec_cnt = mpu->clock.rec_counter;
         if (((val == 0x20) || (val == 0x26)) && (mpu->state.rec == M_RECON))
@@ -558,7 +552,7 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                 break;
             case 0x3f: /* UART mode */
                 mpu401_log("MPU-401: Set UART mode %X\n", val);
-                MPU401_QueueByte(mpu, MSG_MPU_ACK);
+                MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
                 mpu->mode = M_UART;
                 return;
             case 0x80: /* Internal clock */
@@ -631,24 +625,23 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                 break;
             /* Commands 0xa# returning data */
             case 0xab: /* Request and clear recording counter */
-                MPU401_QueueByte(mpu, MSG_MPU_ACK);
+                MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
                 MPU401_QueueByte(mpu, 0);
                 return;
             case 0xac: /* Request version */
-                MPU401_QueueByte(mpu, MSG_MPU_ACK);
+                MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
                 MPU401_QueueByte(mpu, MPU401_VERSION);
                 return;
             case 0xad: /* Request revision */
-                MPU401_QueueByte(mpu, MSG_MPU_ACK);
+                MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
                 MPU401_QueueByte(mpu, MPU401_REVISION);
                 return;
             case 0xaf: /* Request tempo */
-                MPU401_QueueByte(mpu, MSG_MPU_ACK);
+                MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
                 MPU401_QueueByte(mpu, mpu->clock.tempo);
                 return;
             case 0xb1: /* Reset relative tempo */
-                mpu->clock.old_tempo_rel = mpu->clock.tempo_rel;
-                mpu->clock.tempo_rel     = 0x40;
+                MPU401_SetRelativeTempo(mpu, 0x40);
                 break;
             case 0xb8: /* Clear play counters */
                 mpu->state.last_rtcmd = 0;
@@ -713,7 +706,7 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
             case 0xff: /* Reset MPU-401 */
                 mpu401_log("MPU-401: Reset %X\n", val);
                 was_uart = (mpu->mode == M_UART);
-                MPU401_Reset(mpu);
+                mpu401_reset(mpu);
                 if (was_uart)
                     return;
                 break;
@@ -725,7 +718,7 @@ MPU401_WriteCommand(mpu_t *mpu, uint8_t val)
                 break;
         }
 
-    MPU401_QueueByte(mpu, MSG_MPU_ACK);
+    MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | MSG_MPU_ACK);
 }
 
 void
@@ -741,16 +734,16 @@ MPU401_ReadRaiseIRQ(mpu_t *mpu)
 uint8_t
 MPU401_ReadData(mpu_t *mpu)
 {
-    uint8_t ret = MSG_MPU_ACK;
+    uint16_t entry = MSG_MPU_ACK;
 
     if (mpu->queue_used) {
         mpu->queue_pos -= (mpu->queue_pos >= MPU401_QUEUE) ? MPU401_QUEUE : 0;
-        ret = mpu->queue[mpu->queue_pos];
+        entry = mpu->queue[mpu->queue_pos];
         mpu->queue_pos++;
         mpu->queue_used--;
     }
 
-    /* Shouldn't this check mpu->mode? */
+    const uint8_t ret = (uint8_t) entry;
     if (!mpu->intelligent || (mpu->mode == M_UART)) {
         MPU401_ReadRaiseIRQ(mpu);
         return ret;
@@ -779,6 +772,9 @@ MPU401_ReadData(mpu_t *mpu)
     }
 
     MPU401_ReadRaiseIRQ(mpu);
+
+    if (!(entry & MPU_QUEUE_EVENT))
+        return ret;
 
     if ((ret >= 0xf0) && (ret <= 0xf7)) { /* MIDI data request */
         mpu->state.track      = ret & 7;
@@ -822,21 +818,13 @@ MPU401_WriteData(mpu_t *mpu, uint8_t val)
             break;
         case 0xe0: /* Set tempo */
             mpu->state.command_byte = 0;
-            if (mpu->clock.tempo < 8)
-                mpu->clock.tempo = 8;
-            else if (mpu->clock.tempo > 250)
-                mpu->clock.tempo = 250;
-            else
-                mpu->clock.tempo = val;
+            mpu->clock.tempo = MAX(8, MIN(val, 250));
             MPU401_ReCalcClock(mpu);
             MPU401_ReStartClock(mpu);
             return;
         case 0xe1: /* Set relative tempo */
             mpu->state.command_byte  = 0;
-            mpu->clock.old_tempo_rel = mpu->clock.tempo_rel;
-            mpu->clock.tempo_rel     = val;
-            MPU401_ReCalcClock(mpu);
-            MPU401_ReStartClock(mpu);
+            MPU401_SetRelativeTempo(mpu, val);
             return;
         case 0xe2: /* Set gradation for relative tempo */
             mpu->state.command_byte = 0;
@@ -1070,13 +1058,20 @@ MPU401_WriteData(mpu_t *mpu, uint8_t val)
     MPU401_EOIHandlerDispatch(mpu);
 }
 
+/* Zero velocity releases the key while preserving the original bytes on the wire. */
+static uint8_t
+MPU401_MessageType(const uint8_t *msg, uint32_t len)
+{
+    const uint8_t type = msg[0] & 0xf0;
+    return (type == 0x90 && len >= 3 && !msg[2]) ? 0x80 : type;
+}
+
 static void
 MPU401_IntelligentOut(mpu_t *mpu, uint8_t track)
 {
     unsigned int chan;
     unsigned int chrefnum;
     uint8_t      key;
-    uint8_t      msg;
     uint8_t      val;
     int          send;
     int          retrigger;
@@ -1098,7 +1093,7 @@ MPU401_IntelligentOut(mpu_t *mpu, uint8_t track)
             chrefnum  = mpu->ch_toref[chan];
             send      = 1;
             retrigger = 0;
-            switch (msg = mpu->playbuf[track].value[0] & 0xf0) {
+            switch (MPU401_MessageType(mpu->playbuf[track].value, mpu->playbuf[track].vlength)) {
                 case 0x80: /* Note off */
                     if (mpu->inputref[chan].on && (mpu->inputref[chan].M_GETKEY))
                         send = 0;
@@ -1110,7 +1105,7 @@ MPU401_IntelligentOut(mpu_t *mpu, uint8_t track)
                 case 0x90: /* Note on */
                     if (mpu->inputref[chan].on && (mpu->inputref[chan].M_GETKEY))
                         retrigger = 1;
-                    if (mpu->chanref[chrefnum].on && (!(mpu->chanref[chrefnum].M_GETKEY)))
+                    if (mpu->chanref[chrefnum].on && (mpu->chanref[chrefnum].M_GETKEY))
                         retrigger = 1;
 
                     mpu->chanref[chrefnum].M_SETKEY;
@@ -1269,7 +1264,7 @@ MPU401_EOIHandler(void *priv)
     uint8_t i = 0;
     do {
         if (mpu->state.req_mask & (1 << i)) {
-            MPU401_QueueByte(mpu, 0xf0 + i);
+            MPU401_QueueByte(mpu, MPU_QUEUE_EVENT | (0xf0 + i));
             mpu->state.req_mask &= ~(1 << i);
             break;
         }
@@ -1466,7 +1461,7 @@ MPU401_InputMsg(void *priv, uint8_t *msg, uint32_t len)
                 send_thru = 1;
             else if (mpu->filter.midi_thru)
                 send_thru = 1;
-            switch (msg[0] & 0xf0) {
+            switch (MPU401_MessageType(msg, len)) {
                 case 0x80: /* Note off. */
                     if (send_thru) {
                         if (mpu->chanref[chrefnum].on && (mpu->chanref[chrefnum].M_GETKEY))
@@ -1501,8 +1496,8 @@ MPU401_InputMsg(void *priv, uint8_t *msg, uint32_t len)
                                         midi_tx_write(&mpu->tx, key);
                                         midi_tx_write(&mpu->tx, 0);
                                     }
-                                    mpu->inputref[chan].M_DELKEY;
                                 }
+                                mpu->inputref[chan].M_DELKEY;
                             }
                         }
                     }
@@ -1735,7 +1730,7 @@ mpu401_init(mpu_t *mpu, uint16_t addr, int irq, int mode, int receive_input)
     timer_add(&mpu->mpu401_event_callback, MPU401_Event, mpu, 0);
     timer_add(&mpu->mpu401_eoi_callback, MPU401_EOIHandler, mpu, 0);
 
-    MPU401_Reset(mpu);
+    mpu401_reset(mpu);
 
     if (receive_input)
         midi_in_handler(1, MPU401_InputMsg, MPU401_InputSysex, MPU401_InputQueueRemain, mpu);
@@ -1870,14 +1865,6 @@ static void
 mpu401_pc98_write(uint16_t port, uint8_t value, void *priv)
 {
     mpu401_write((port >> 1) & 1, value, priv);
-}
-
-void
-mpu401_reset(mpu_t *mpu)
-{
-    timer_disable(&mpu->mpu401_eoi_callback);
-    MPU401_ClrQueue(mpu);
-    MPU401_Reset(mpu);
 }
 
 static void

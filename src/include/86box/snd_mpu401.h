@@ -30,9 +30,9 @@
 #define MPU401_TIMECONSTANT (60000000.0 / 1000.0)
 
 /*helpers*/
-#define M_GETKEY key[key / 32] & (1 << (key % 32))
-#define M_SETKEY key[key / 32] |= (1 << (key % 32))
-#define M_DELKEY key[key / 32] &= ~(1 << (key % 32))
+#define M_GETKEY key[key / 32] & (1u << (key % 32))
+#define M_SETKEY key[key / 32] |= (1u << (key % 32))
+#define M_DELKEY key[key / 32] &= ~(1u << (key % 32))
 
 typedef enum MpuMode {
     M_UART,
@@ -80,7 +80,7 @@ typedef struct mpu_t {
     uint8_t  is_mca;
     uint8_t  is_scc1;
     uint8_t  status;
-    uint8_t  queue[MPU401_QUEUE];
+    uint16_t queue[MPU401_QUEUE];
     uint8_t  pos_regs[8];
     MpuMode  mode;
     uint8_t  rec_queue[MPU401_INPUT_QUEUE];
