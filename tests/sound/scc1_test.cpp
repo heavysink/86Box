@@ -288,6 +288,51 @@ TEST_F(SCC1, EveryJumperCombinationSupportsIntelligentAndUARTCommands)
     }
 }
 
+TEST_F(SCC1, TrackRejectsMissingStatusAndIgnoresTrailingData)
+{
+    ASSERT_NE(StartSynthetic(), nullptr);
+    std::unique_ptr<mpu_t, void (*)(void *)> mpu(
+        static_cast<mpu_t *>(scc1_mpu401_device.init(&scc1_mpu401_device)), scc1_mpu401_device.close);
+    ASSERT_NE(mpu, nullptr);
+    auto &mcu = scc1->emu.GetMCU();
+    const auto start = mcu.uart_write_ptr;
+    const auto data = [](uint8_t byte) { io_write(installed_base, byte, io_priv); };
+    for (auto command : {0xec, 0xb8, 0x0a}) {
+        io_write(installed_base + 1, command, io_priv);
+        ASSERT_EQ(io_read(installed_base, io_priv), MSG_MPU_ACK);
+        if (command == 0xec)
+            data(1); // Enable track 0.
+    }
+    const auto request = [&]() {
+        mpu->mpu401_event_callback.callback(mpu.get());
+        EXPECT_EQ(io_read(installed_base, io_priv), 0xf0);
+        data(1); // Play on the next tick.
+    };
+    request();
+    data(60); // Running status without a preceding channel message.
+    ASSERT_FALSE(mpu->state.track_req);
+    EXPECT_EQ(mpu->playbuf[0].vlength, 0);
+    request();
+    EXPECT_EQ(mcu.uart_write_ptr, start);
+    data(0x94);
+    data(60);
+    data(100);
+    data(42); // No new request yet.
+    ASSERT_EQ(mpu->playbuf[0].vlength, 3);
+    request();
+    data(61);
+    data(90);
+    request();
+    data(0xc4);
+    data(19);
+    request();
+    data(20);
+    request();
+    const uint8_t expected[] = {0x94, 60, 100, 0x94, 61, 90, 0xc4, 19, 0xc4, 20};
+    ASSERT_EQ(mcu.uart_write_ptr, start + sizeof(expected));
+    EXPECT_EQ(memcmp(mcu.uart_buffer + start, expected, sizeof(expected)), 0);
+}
+
 TEST_F(SCC1, ConductorAcceptsConsecutiveSysExBeforeTempo)
 {
     ASSERT_NE(StartSynthetic(), nullptr);
@@ -307,6 +352,8 @@ TEST_F(SCC1, ConductorAcceptsConsecutiveSysExBeforeTempo)
         data(command);
         if (command == 0xe0)
             data(230);
+        data(42); // Extra data must not extend a completed command.
+        EXPECT_EQ(mpu->state.data_onoff, -1);
         auto &timer = mpu->mpu401_eoi_callback;
         EXPECT_TRUE(timer_is_enabled(&timer));
         timer_disable(&timer);

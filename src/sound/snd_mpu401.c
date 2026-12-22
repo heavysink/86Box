@@ -329,6 +329,8 @@ MPU401_Reset(mpu_t *mpu)
     mpu->condbuf.type                               = T_OVERFLOW;
 
     for (i = 0; i < 8; i++) {
+        mpu->playbuf[i].length                      = 0;
+        mpu->playbuf[i].vlength                     = 0;
         mpu->playbuf[i].type                        = T_OVERFLOW;
         mpu->playbuf[i].counter                     = 0;
     }
@@ -806,8 +808,6 @@ MPU401_ReadData(mpu_t *mpu)
 static void
 MPU401_WriteData(mpu_t *mpu, uint8_t val)
 {
-    unsigned int posd;
-
     if (!mpu->intelligent || (mpu->mode == M_UART)) {
         if (mpu->tx_cb != NULL) {
             mpu->tx_cb(mpu->tx_priv, val);
@@ -985,7 +985,6 @@ MPU401_WriteData(mpu_t *mpu, uint8_t val)
             case -1:
                 return;
             case 0: /* Timing byte */
-                mpu->condbuf.vlength = 0;
                 if (val < 0xf0)
                     mpu->state.data_onoff++;
                 else {
@@ -1002,18 +1001,18 @@ MPU401_WriteData(mpu_t *mpu, uint8_t val)
                 if ((val == 0xf8) || (val == 0xf9) || (val == 0xfc))
                     mpu->condbuf.type = T_OVERFLOW;
 
-                mpu->condbuf.value[mpu->condbuf.vlength] = val;
-                mpu->condbuf.vlength++;
-
-                if ((val & 0xf0) != 0xe0)
-                    MPU401_EOIHandlerDispatch(mpu);
-                else
-                    mpu->state.data_onoff++;
+                mpu->condbuf.value[0] = val;
+                if ((val & 0xf0) == 0xe0) {
+                    mpu->state.data_onoff = 2;
+                    break;
+                }
+                mpu->state.data_onoff = -1;
+                MPU401_EOIHandlerDispatch(mpu);
                 break;
 
             case 2: /* Command byte #2 */
-                mpu->condbuf.value[mpu->condbuf.vlength] = val;
-                mpu->condbuf.vlength++;
+                mpu->condbuf.value[1] = val;
+                mpu->state.data_onoff = -1;
                 MPU401_EOIHandlerDispatch(mpu);
                 break;
 
@@ -1022,71 +1021,53 @@ MPU401_WriteData(mpu_t *mpu, uint8_t val)
         }
         return;
     }
+
+    struct track *track = &mpu->playbuf[mpu->state.track];
     switch (mpu->state.data_onoff) {
-        /* Data */
-        case -1:
-            return;
         case 0: /* Timing byte */
-            if (val < 0xf0)
+            if (val < 0xf0) {
+                track->counter        = val;
+                track->vlength        = 0;
+                mpu->state.send_now   = (val == 0);
                 mpu->state.data_onoff = 1;
-            else {
-                mpu->state.data_onoff = -1;
-                MPU401_EOIHandlerDispatch(mpu);
-                mpu->state.track_req = 0;
                 return;
             }
-            mpu->state.send_now                    = (val == 0);
-            mpu->playbuf[mpu->state.track].counter = val;
             break;
+
         case 1: /* MIDI */
-            mpu->playbuf[mpu->state.track].vlength++;
-            posd = mpu->playbuf[mpu->state.track].vlength;
-  
-            if (posd == 1) {
-                switch (val & 0xf0) {
-                    case 0xc0:
-                    case 0xd0: /* MIDI Message */
-                        mpu->playbuf[mpu->state.track].type            = T_MIDI_NORM;
-                        mpu->state.data_len = mpu->playbuf[mpu->state.track].length = 2;
-                        break;
-                    case 0x80:
-                    case 0x90:
-                    case 0xa0:
-                    case 0xb0:
-                    case 0xe0:
-                        mpu->playbuf[mpu->state.track].type            = T_MIDI_NORM;
-                        mpu->state.data_len = mpu->playbuf[mpu->state.track].length = 3;
-                        break;
-                    case 0xf0: /* System message or mark */
-                        mpu->playbuf[mpu->state.track].sys_val = val;
-                        if (val > 0xf7) {
-                            mpu->playbuf[mpu->state.track].type = T_MARK;
-                            if (val == 0xf9)
-                                mpu->clock.measure_counter = 0;
-                        } else
-                            mpu->playbuf[mpu->state.track].type = T_OVERFLOW;
-
-                        mpu->state.data_len = 1;
-                        break;
-
-                    default: /* MIDI with running status */
-                        posd++;
-                        mpu->state.data_len                 = mpu->playbuf[mpu->state.track].length;
-                        mpu->playbuf[mpu->state.track].vlength++;
-                        mpu->playbuf[mpu->state.track].type = T_MIDI_NORM;
-                        break;
+            if (!track->vlength) {
+                if (val >= 0xf0) {
+                    track->sys_val = val;
+                    track->type    = (val > 0xf7) ? T_MARK : T_OVERFLOW;
+                    if (val == 0xf9)
+                        mpu->clock.measure_counter = 0;
+                    break;
                 }
+                if (val & 0x80) {
+                    const uint8_t status = val & 0xf0;
+                    track->length = (status == 0xc0 || status == 0xd0) ? 2 : 3;
+                } else
+                    track->vlength = 1; /* Running status reuses value[0]. */
+                track->type = T_MIDI_NORM;
             }
 
-            if (!((posd == 1) && (val >= 0xf0)))
-                mpu->playbuf[mpu->state.track].value[posd - 1] = val;
-
-            if (posd == mpu->state.data_len) {
-                MPU401_EOIHandlerDispatch(mpu);
-                mpu->state.track_req = 0;
+            if (track->vlength >= track->length || track->length > sizeof(track->value)) {
+                track->type    = T_OVERFLOW;
+                track->vlength = 0;
+                break;
             }
+            track->value[track->vlength++] = val;
+            if (track->vlength < track->length)
+                return;
             break;
+
+        default:
+            return;
     }
+
+    mpu->state.data_onoff = -1;
+    mpu->state.track_req  = 0;
+    MPU401_EOIHandlerDispatch(mpu);
 }
 
 static void
@@ -1199,7 +1180,6 @@ MPU401_Event(void *priv)
             if (mpu->condbuf.counter)
                 mpu->condbuf.counter--;
             if (!mpu->condbuf.counter) {
-                mpu->condbuf.vlength = 0;
                 mpu->condbuf.counter = 0xf0;
                 mpu->state.req_mask |= (1 << 9);
             }
@@ -1273,7 +1253,6 @@ MPU401_EOIHandler(void *priv)
     if (mpu->state.send_now) {
         mpu->state.send_now = 0;
         if (mpu->state.cond_req) {
-            mpu->condbuf.vlength = 0;
             mpu->condbuf.counter = 0xf0;
             mpu->state.req_mask |= (1 << 9);
         } else
